@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     default_social_model: str = "gpt-5-mini"
     default_fundamentals_model: str = "gpt-5-mini"
 
+    # Local development only: treat requests with a missing or invalid token
+    # as the built-in dev user. Never enable this on a reachable server.
+    auth_dev_bypass: bool = False
+
     # Daily limit
     free_daily_limit: int = 4
 
