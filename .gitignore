@@ -225,3 +225,6 @@ tradingagents/include/
 tradingagents/pyvenv.cfg
 tradingagents/__pycache__/
 tradingagents/.DS_Store
+
+# Backups written by backend/scripts/rebuild_analysis_views.py --apply
+analysis_views_backup_*.json
