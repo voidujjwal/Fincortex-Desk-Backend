@@ -30,6 +30,11 @@ from app.websocket import ws_manager
 
 logger = logging.getLogger("tradingagents.services")
 
+
+def _model_for(models_sel: dict, key: str) -> Optional[str]:
+    """The model recorded for an agent, or the run's quick model, or None."""
+    return models_sel.get(key) or models_sel.get("quick_think_llm") or None
+
 AGENT_NAMES = {
     "market_report": "technical",
     "sentiment_report": "sentiment",
@@ -80,6 +85,15 @@ class AnalysisService:
             ticker,
             models,
         )
+
+        missing = self.trading_service.missing_api_keys(models)
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail="These models need an API key the server does not have: "
+                + ", ".join(missing)
+                + ". Pick other models or add the key to the backend .env.",
+            )
 
         plan = await self._get_user_plan(user_id)
         logger.info("Plan check for user %s: %s", user_id, plan)
@@ -209,25 +223,25 @@ class AnalysisService:
         agent_outputs = {
             "technical": {
                 "status": "completed" if m_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("technical", models_sel.get("quick_think_llm", "gpt-5-mini")),
+                "model": _model_for(models_sel, "technical"),
                 "content": m_rep or ("Waiting for technical analysis report..." if status == "running" else ""),
                 "progress": 100 if m_rep else (30 if status == "running" else 0),
             },
             "fundamental": {
                 "status": "completed" if f_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("fundamental", models_sel.get("deep_think_llm", "gpt-5.2")),
+                "model": _model_for(models_sel, "fundamental"),
                 "content": f_rep or ("Waiting for fundamental analysis report..." if status == "running" else ""),
                 "progress": 100 if f_rep else (30 if status == "running" else 0),
             },
             "news": {
                 "status": "completed" if n_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("news", models_sel.get("quick_think_llm", "gpt-5-mini")),
+                "model": _model_for(models_sel, "news"),
                 "content": n_rep or ("Waiting for news analysis report..." if status == "running" else ""),
                 "progress": 100 if n_rep else (30 if status == "running" else 0),
             },
             "social": {
                 "status": "completed" if s_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("social", models_sel.get("quick_think_llm", "gpt-5-mini")),
+                "model": _model_for(models_sel, "social"),
                 "content": s_rep or ("Waiting for social sentiment analysis report..." if status == "running" else ""),
                 "progress": 100 if s_rep else (30 if status == "running" else 0),
             },
@@ -245,7 +259,7 @@ class AnalysisService:
                 "confidence": None,
                 "risk_score": None,
                 "risk_level": None,
-                "models_used": list(models_sel.values()) if models_sel else [],
+                "models_used": list(dict.fromkeys(v for v in models_sel.values() if v)) if models_sel else [],
                 "model_selection": models_sel,
             })
             return result
@@ -284,7 +298,7 @@ class AnalysisService:
                 "confidence": None,
                 "risk_score": None,
                 "risk_level": None,
-                "models_used": list(models_sel.values()) if models_sel else [],
+                "models_used": list(dict.fromkeys(v for v in models_sel.values() if v)) if models_sel else [],
                 "model_selection": models_sel,
             })
             return result
@@ -402,7 +416,7 @@ class AnalysisService:
             "confidence": confidence,
             "risk_score": risk_score,
             "risk_level": risk_level_str,
-            "models_used": list(models_sel.values()) if models_sel else [],
+            "models_used": list(dict.fromkeys(v for v in models_sel.values() if v)) if models_sel else [],
             "model_selection": models_sel,
         })
         return result
@@ -626,6 +640,8 @@ class AnalysisService:
             await self.analysis_repo.update(job_id, {
                 "status": "completed",
                 "decision": decision,
+                # The model each role actually ran on, keyed as the UI reads it.
+                "selected_models": result.get("models_used") or models,
                 "summary": str(final_state.get("final_trade_decision") or decision or "")[:1000],
                 "execution_time": round(exec_time, 2),
                 "completed_at": utc_now().isoformat(),

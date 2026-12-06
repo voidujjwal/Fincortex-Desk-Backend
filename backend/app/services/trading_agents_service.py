@@ -1,11 +1,12 @@
 """TradingAgents wrapper service.
 
-This service wraps the existing TradingAgents execution pipeline
-without modifying any core TradingAgents code.
+This service runs the TradingAgents pipeline for the API,
+giving each agent role the model the user picked for it.
 """
 
 import asyncio
 import logging
+import os
 import time
 from typing import Any, Optional, Callable
 
@@ -16,11 +17,56 @@ from app.utils.helpers import utc_now
 
 logger = logging.getLogger("tradingagents.wrapper")
 
-AGENT_MODEL_KEYS = {
+# Which request key picks the model for each role in the graph, in order of
+# preference, and whether a role with no pick uses the quick or deep model.
+ROLE_MODEL_KEYS: dict[str, tuple[tuple[str, ...], str]] = {
+    "market": (("technical",), "quick"),
+    "social": (("social", "sentiment"), "quick"),
+    "news": (("news",), "quick"),
+    "fundamentals": (("fundamentals", "fundamental"), "quick"),
+    "bull": (("debate_bull",), "quick"),
+    "bear": (("debate_bear",), "quick"),
+    "research_manager": ((), "deep"),
+    "trader": (("trader",), "quick"),
+    "risk_debators": ((), "quick"),
+    # The portfolio manager judges the risk debate and makes the final call.
+    "portfolio_manager": (("risk_manager",), "deep"),
+    "signal_processor": ((), "quick"),
+}
+
+# The request/UI key each role's model is reported under.
+UI_KEY_FOR_ROLE = {
     "market": "technical",
     "social": "social",
     "news": "news",
-    "fundamentals": "fundamentals",
+    "fundamentals": "fundamental",
+    "bull": "debate_bull",
+    "bear": "debate_bear",
+    "research_manager": "research_manager",
+    "trader": "trader",
+    "risk_debators": "risk_debators",
+    "portfolio_manager": "risk_manager",
+}
+
+# Environment variables that hold each provider's API key (any one will do).
+PROVIDER_KEY_ENV = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "xai": ("XAI_API_KEY",),
+    "nvidia": ("NVIDIA_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "ollama": (),
+}
+
+PROVIDER_LABELS = {
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "google": "Google Gemini",
+    "xai": "xAI",
+    "nvidia": "NVIDIA",
+    "openrouter": "OpenRouter",
+    "ollama": "Ollama",
 }
 
 MODEL_CATALOG = {
@@ -57,16 +103,6 @@ MODEL_CATALOG = {
     "glm-4.7-flash:latest": "ollama",
 }
 
-PROVIDER_FALLBACK_MODELS = {
-    "openai": "gpt-5-mini",
-    "anthropic": "claude-haiku-4-5",
-    "google": "gemini-2.5-flash",
-    "xai": "grok-4-1-fast-non-reasoning",
-    "nvidia": "nvidia/nemotron-3-nano-30b-a3b",
-    "openrouter": "z-ai/glm-4.5-air",
-    "ollama": "qwen3:latest",
-}
-
 DEFAULT_TIMEOUT_SECONDS = 600
 
 
@@ -78,7 +114,7 @@ class TradingAgentsService:
     avoid blocking the event loop.
 
     Supports:
-    - Per-agent dynamic model selection
+    - A model per role, each on its own provider
     - Configurable execution timeout
     - Progress callbacks for real-time streaming
     - Execution time tracking
@@ -118,31 +154,6 @@ class TradingAgentsService:
             return "openai"
         return "openai"
 
-    def _coerce_to_provider(self, model_name: str, provider: str) -> str:
-        """Ensure a model belongs to the given provider.
-
-        If the model resolves to a different provider, it is replaced with a
-        same-provider fallback model so a provider client is never invoked
-        with a foreign model (which would fail with a 404 model/provider
-        mismatch).
-        """
-        if not model_name:
-            return PROVIDER_FALLBACK_MODELS.get(provider, "")
-        if self._resolve_provider(model_name) == provider:
-            return model_name
-        fallback = PROVIDER_FALLBACK_MODELS.get(provider)
-        if fallback and fallback != model_name:
-            logger.warning(
-                "Model %r belongs to provider %r but analysis provider is %r; "
-                "substituting with %r to avoid model/provider mismatch",
-                model_name,
-                self._resolve_provider(model_name),
-                provider,
-                fallback,
-            )
-            return fallback
-        return model_name
-
     _PROVIDER_BACKEND_URLS = {
         "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/",
@@ -151,80 +162,78 @@ class TradingAgentsService:
         "xai": "https://api.x.ai/v1",
         "openrouter": "https://openrouter.ai/api/v1",
         "ollama": "http://localhost:11434/v1",
-        "zhipu": None,
     }
+
+    def resolve_role_models(self, models: Optional[dict]) -> dict[str, str]:
+        """The model each role in the graph will run on.
+
+        A role uses the model picked for it in the request; a role with no
+        pick uses the request's quick or deep model, and failing that the
+        default config. Nothing is swapped for another provider's model.
+        """
+        picked = {k: str(v).strip() for k, v in (models or {}).items() if k and v and str(v).strip()}
+        quick = picked.get("quick_think_llm") or picked.get("quick_think") or DEFAULT_CONFIG["quick_think_llm"]
+        deep = picked.get("deep_think_llm") or picked.get("deep_think") or DEFAULT_CONFIG["deep_think_llm"]
+        roles: dict[str, str] = {}
+        for role, (keys, tier) in ROLE_MODEL_KEYS.items():
+            chosen = next((picked[k] for k in keys if picked.get(k)), None)
+            roles[role] = chosen or (deep if tier == "deep" else quick)
+        return roles
+
+    def missing_api_keys(self, models: Optional[dict]) -> list[str]:
+        """Providers the request needs whose API key is not configured."""
+        missing = []
+        providers = {self._resolve_provider(m) for m in self.resolve_role_models(models).values()}
+        for provider in sorted(providers):
+            envs = PROVIDER_KEY_ENV.get(provider, ())
+            if envs and not any(os.environ.get(e) for e in envs):
+                missing.append(f"{PROVIDER_LABELS.get(provider, provider)} ({envs[0]})")
+        return missing
+
+    def models_report(self, role_models: dict[str, str]) -> dict[str, str]:
+        """Role models keyed the way the API and UI read them."""
+        report = {UI_KEY_FOR_ROLE[r]: m for r, m in role_models.items() if r in UI_KEY_FOR_ROLE}
+        report["quick_think_llm"] = role_models.get("signal_processor", "")
+        report["deep_think_llm"] = role_models.get("research_manager", "")
+        return {k: v for k, v in report.items() if v}
 
     def _build_config(
         self,
-        models: dict[str, str],
+        role_models: dict[str, str],
         selected_analysts: Optional[list[str]] = None,
         max_debate_rounds: int = 1,
         max_risk_discuss_rounds: int = 1,
     ) -> dict:
-        """Build a TradingAgents config from the API request.
+        """Build a TradingAgents config that gives every role its own model.
 
-        Dynamically maps per-agent model selection to the TradingAgents
-        config keys. The frontend sends models like:
-        {"technical": "Gemini", "news": "GLM", "social": "Grok"}
-
-        These are mapped to deep_think_llm and quick_think_llm based on
-        agent role priority (technical > news > social > fundamentals).
+        Each model is sent to its own provider, so one analysis can mix
+        providers (e.g. a Gemini market analyst and a Claude portfolio
+        manager).
         """
         config = dict(DEFAULT_CONFIG)
 
-        # Normalize agent keys so both frontend spellings are recognized
-        normalized = {k: v for k, v in models.items() if k and v}
-        if "fundamental" in normalized and "fundamentals" not in normalized:
-            normalized["fundamentals"] = normalized.pop("fundamental")
+        def spec(model: str) -> dict:
+            provider = self._resolve_provider(model)
+            return {
+                "provider": provider,
+                "model": model,
+                "backend_url": self._PROVIDER_BACKEND_URLS.get(provider),
+            }
 
-        # Resolve model values in priority order (technical first, then news, social, fundamentals)
-        ordered_keys = ["technical", "news", "social", "fundamentals"]
-        reserved = set(ordered_keys) | {
-            "provider",
-            "deep_think_llm",
-            "deep_think",
-            "quick_think_llm",
-            "quick_think",
-        }
-        ordered_values = [normalized[k] for k in ordered_keys if normalized.get(k)]
+        config["role_llms"] = {role: spec(model) for role, model in role_models.items()}
 
-        # Also include any non-reserved keys the user might have sent
-        for key, val in normalized.items():
-            if key not in reserved and val not in ordered_values:
-                ordered_values.append(val)
-
-        deep_model = (
-            normalized.get("deep_think_llm")
-            or normalized.get("deep_think")
-            or (ordered_values[0] if ordered_values else "gpt-5.2")
-        )
-        quick_model = (
-            normalized.get("quick_think_llm")
-            or normalized.get("quick_think")
-            or (ordered_values[1] if len(ordered_values) > 1 else deep_model)
-        )
-
-        # Provider selection: explicit "provider" wins, otherwise infer from
-        # the primary (deep) model. Both models are then coerced to this
-        # single provider so no provider client ever receives a foreign model.
-        explicit_provider = str(normalized.get("provider") or "").lower()
-        if explicit_provider in PROVIDER_FALLBACK_MODELS:
-            provider = explicit_provider
+        # The shared quick/deep models stay set for anything outside the roles.
+        deep = config["role_llms"]["research_manager"]
+        quick = config["role_llms"]["signal_processor"]
+        config["llm_provider"] = deep["provider"]
+        config["deep_think_llm"] = deep["model"]
+        config["backend_url"] = deep["backend_url"]
+        if quick["provider"] == deep["provider"]:
+            config["quick_think_llm"] = quick["model"]
         else:
-            if explicit_provider:
-                logger.warning(
-                    "Unknown provider %r in request; inferring provider from models",
-                    explicit_provider,
-                )
-            provider = self._resolve_provider(deep_model)
-
-        config["deep_think_llm"] = self._coerce_to_provider(deep_model, provider)
-        config["quick_think_llm"] = self._coerce_to_provider(quick_model, provider)
-        config["llm_provider"] = provider
-
-        backend_url = self._PROVIDER_BACKEND_URLS.get(provider)
-        if backend_url:
-            config["backend_url"] = backend_url
+            # The shared quick slot must use the shared provider; every role
+            # that would use it already has its own model above.
+            config["quick_think_llm"] = deep["model"]
 
         if selected_analysts:
             config["selected_analysts"] = selected_analysts
@@ -233,24 +242,6 @@ class TradingAgentsService:
         config["max_risk_discuss_rounds"] = max_risk_discuss_rounds
 
         return config
-
-    def _build_per_agent_assignments(
-        self,
-        models: dict[str, str],
-    ) -> dict[str, str]:
-        """Map internal analyst agent names to the user-supplied model names.
-
-        Returns a dict like {"market": "Gemini", "news": "GLM", ...}
-        """
-        assignments: dict[str, str] = {}
-        for agent_key, model_key in AGENT_MODEL_KEYS.items():
-            if model_key in models:
-                assignments[agent_key] = models[model_key]
-            elif agent_key == "fundamentals" and "fundamental" in models:
-                assignments[agent_key] = models["fundamental"]
-            elif agent_key in models:
-                assignments[agent_key] = models[agent_key]
-        return assignments
 
     async def run_analysis(
         self,
@@ -285,9 +276,12 @@ class TradingAgentsService:
             Exception: Any error from the TradingAgents pipeline
         """
         effective_timeout = timeout or self.default_timeout
-        agent_assignments = self._build_per_agent_assignments(models)
+        missing = self.missing_api_keys(models)
+        if missing:
+            raise ValueError("No API key configured for " + ", ".join(missing))
+        role_models = self.resolve_role_models(models)
         config = self._build_config(
-            models,
+            role_models,
             selected_analysts,
             max_debate_rounds,
             max_risk_discuss_rounds,
@@ -380,7 +374,8 @@ class TradingAgentsService:
             "decision": result["decision"],
             "ticker": ticker,
             "selected_models": models,
-            "agent_assignments": agent_assignments,
+            "role_models": role_models,
+            "models_used": self.models_report(role_models),
             "execution_time_seconds": round(result.get("elapsed", total_elapsed), 2),
             "total_time_seconds": round(total_elapsed, 2),
         }
