@@ -1,36 +1,82 @@
-from datetime import datetime
-from typing import Optional, Union
+import re
+from datetime import date, datetime, timezone
+from typing import Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+TICKER_PATTERN = r"^[A-Z0-9^][A-Z0-9.\-=^]{0,14}$"
+MODEL_KEYS = {
+    "quick_think", "deep_think", "quick_think_llm", "deep_think_llm",
+    "technical", "fundamental", "fundamentals", "news", "social", "sentiment",
+    "debate_bull", "debate_bear", "trader", "risk_manager",
+}
+
+Market = Literal["US", "India", "Crypto", "Forex"]
+Horizon = Literal["Intraday", "Swing", "Long Term"]
+Depth = Literal["shallow", "medium", "deep"]
+Analyst = Literal["market", "social", "news", "fundamentals"]
 
 
 class AnalysisRequest(BaseModel):
-    ticker: str = Field(..., min_length=1, max_length=10, description="Stock ticker symbol")
-    market: Optional[str] = Field(default="US", description="Market region e.g. US, India, Crypto, Forex")
-    investment_horizon: Optional[str] = Field(default="Swing", description="Horizon e.g. Intraday, Swing, Long Term")
-    research_depth: Optional[str] = Field(default="shallow", description="Depth e.g. shallow, medium, deep")
-    analysis_date: Optional[str] = Field(default=None, description="Trade date in YYYY-MM-DD format; defaults to today")
-    quick_think_llm: Optional[str] = Field(default=None, description="Thinking Agent LLM")
-    deep_think_llm: Optional[str] = Field(default=None, description="Deep Thinking Agent LLM")
-    models: Optional[dict[str, str]] = Field(
-        default=None,
-        description="Per-agent model selection, e.g. {'technical': 'Gemini', 'news': 'GLM'}"
-    )
-    model_selection: Optional[dict[str, str]] = Field(
-        default=None,
-        description="Alias for per-agent model selection"
-    )
-    selected_analysts: Optional[list[str]] = Field(
-        default=None,
-        description="List of analyst types to include",
-    )
-    max_debate_rounds: Optional[int] = Field(
-        default=1, ge=1, le=10, description="Maximum debate rounds for investment debate"
-    )
-    max_risk_discuss_rounds: Optional[int] = Field(
-        default=1, ge=1, le=10, description="Maximum risk discussion rounds"
-    )
-    notes: Optional[str] = Field(default=None, description="Optional user notes")
+    ticker: str = Field(..., min_length=1, max_length=15, description="Ticker as Yahoo Finance writes it, e.g. AAPL, BRK.B, INFY.NS, BTC-USD, ^GSPC")
+    market: Market = Field(default="US")
+    investment_horizon: Optional[Horizon] = Field(default=None)
+    research_depth: Depth = Field(default="shallow")
+    analysis_date: Optional[date] = Field(default=None, description="Trade date (YYYY-MM-DD); defaults to today (UTC)")
+    quick_think_llm: Optional[str] = Field(default=None, max_length=100)
+    deep_think_llm: Optional[str] = Field(default=None, max_length=100)
+    models: Optional[dict[str, str]] = Field(default=None, description="Per-agent model selection")
+    model_selection: Optional[dict[str, str]] = Field(default=None, description="Alias for models")
+    selected_analysts: Optional[list[Analyst]] = Field(default=None, min_length=1, max_length=4)
+    max_debate_rounds: Optional[int] = Field(default=None, ge=1, le=3)
+    max_risk_discuss_rounds: Optional[int] = Field(default=None, ge=1, le=3)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def _ticker(cls, v):
+        v = str(v or "").strip().upper()
+        if not re.fullmatch(TICKER_PATTERN, v):
+            raise ValueError("Use a ticker like AAPL, BRK.B, INFY.NS, BTC-USD or ^GSPC")
+        return v
+
+    @field_validator("analysis_date")
+    @classmethod
+    def _date(cls, v):
+        if v is None:
+            return v
+        today = datetime.now(timezone.utc).date()
+        if v > today:
+            raise ValueError("The analysis date cannot be in the future")
+        if v < date(2000, 1, 1):
+            raise ValueError("The analysis date must be on or after 2000-01-01")
+        return v
+
+    @field_validator("selected_analysts")
+    @classmethod
+    def _analysts(cls, v):
+        return list(dict.fromkeys(v)) if v else v
+
+    @field_validator("models", "model_selection")
+    @classmethod
+    def _models(cls, v):
+        if not v:
+            return v
+        if len(v) > len(MODEL_KEYS):
+            raise ValueError("Too many model entries")
+        unknown = sorted(k for k in v if k not in MODEL_KEYS)
+        if unknown:
+            raise ValueError("Unknown agent keys: " + ", ".join(unknown))
+        for model in v.values():
+            if len(str(model)) > 100:
+                raise ValueError("Model names are at most 100 characters")
+        return v
+
+    @field_validator("notes")
+    @classmethod
+    def _notes(cls, v):
+        return v.strip() or None if v else None
 
 
 class AnalysisResponse(BaseModel):
@@ -45,7 +91,7 @@ class AnalysisDetail(BaseModel):
     company_name: Optional[str] = None
     market: Optional[str] = "US"
     analysis_date: Optional[str] = None
-    investment_horizon: Optional[str] = "Swing"
+    investment_horizon: Optional[str] = None
     notes: Optional[str] = None
     status: str
     selected_models: Optional[dict] = None
@@ -74,6 +120,14 @@ class AnalysisDetail(BaseModel):
     duration_ms: Optional[int] = None
     error: Optional[str] = None
     error_message: Optional[str] = None
+    error_code: Optional[str] = None
+    failed_stage: Optional[str] = None
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    cost_usd: Optional[float] = None
+    token_usage: Optional[dict] = None
+    agent_timings: Optional[dict] = None
+    usage_refunded: Optional[bool] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     completed_at: Optional[str] = None
@@ -88,10 +142,9 @@ class HistoryResponse(BaseModel):
 
 
 class ModelsResponse(BaseModel):
-    models: Optional[list[dict]] = None
+    model_config = ConfigDict(extra="allow")
 
-    class Config:
-        extra = "allow"
+    models: Optional[list[dict]] = None
 
 
 

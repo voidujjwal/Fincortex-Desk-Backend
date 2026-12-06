@@ -7,12 +7,20 @@ giving each agent role the model the user picked for it.
 import asyncio
 import logging
 import os
+import threading
 import time
 from typing import Any, Optional, Callable
 
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 from tradingagents.default_config import DEFAULT_CONFIG
 
+from app.services.run_tracking import (
+    AGENTS_FOR_ROLE,
+    MissingKeyError,
+    StepTimer,
+    TokenUsageTracker,
+    agent_for_node,
+)
 from app.utils.helpers import utc_now
 
 logger = logging.getLogger("tradingagents.wrapper")
@@ -89,14 +97,9 @@ MODEL_CATALOG = {
     "grok-4-fast-non-reasoning": "xai",
     "grok-4-1-fast-reasoning": "xai",
     # NVIDIA (OpenAI-compatible endpoint)
-    "nvidia/nemotron-3-super-120b-a12b": "nvidia",
-    "nvidia/nemotron-3-nano-30b-a3b": "nvidia",
     "nvidia/nemotron-3-ultra-550b-a55b": "nvidia",
-    "nvidia/llama-3.1-nemotron-70b-instruct": "nvidia",
-    "meta/llama-3.3-70b-instruct": "nvidia",
     # OpenRouter
     "z-ai/glm-4.5-air": "openrouter",
-    "poolside/laguna-s-2.1:free": "openrouter",
     # Ollama (local)
     "qwen3:latest": "ollama",
     "gpt-oss:latest": "ollama",
@@ -122,13 +125,16 @@ class TradingAgentsService:
 
     def __init__(self, default_timeout: int = DEFAULT_TIMEOUT_SECONDS):
         self._active_jobs: dict[str, TradingAgentsGraph] = {}
+        self._stop_flags: dict[str, threading.Event] = {}
+        # Usage of a finished run, kept until the caller collects it.
+        self.last_usage: dict[str, tuple[dict, dict]] = {}
         self.default_timeout = default_timeout
 
     def _resolve_provider(self, model_name: str) -> str:
         """Determine the LLM provider from a model name string.
 
         The known model catalog is checked first so every model exposed by
-        the API resolves deterministically (e.g. meta/llama-3.3-70b-instruct
+        the API resolves deterministically (e.g. nvidia/nemotron-3-ultra-550b-a55b
         is NVIDIA-hosted, gpt-oss:latest is Ollama). Unknown model names
         fall back to name heuristics.
         """
@@ -252,33 +258,24 @@ class TradingAgentsService:
         max_debate_rounds: int = 1,
         max_risk_discuss_rounds: int = 1,
         analysis_date: Optional[str] = None,
-        progress_callback: Optional[Callable[[float, str], None]] = None,
+        user_context: str = "",
+        on_step: Optional[Callable[[str, dict], None]] = None,
         timeout: Optional[int] = None,
     ) -> dict:
         """Run a full TradingAgents analysis for a ticker.
 
-        Args:
-            job_id: Unique job identifier
-            ticker: Stock ticker symbol
-            models: Per-agent model selection dict
-            selected_analysts: List of analyst types to include
-            max_debate_rounds: Maximum debate rounds
-            max_risk_discuss_rounds: Maximum risk discussion rounds
-            analysis_date: Trade date (YYYY-MM-DD); defaults to "today" if not provided
-            progress_callback: Optional callback(progress, agent_name)
-            timeout: Execution timeout in seconds (defaults to 600)
+        on_step(node_name, update) is called on the worker thread after each
+        graph step. When the timeout passes, the run is asked to stop at the
+        next step boundary (an LLM call already in flight still finishes) and
+        asyncio.TimeoutError is raised here.
 
-        Returns:
-            Dict with job_id, final_state, decision, ticker, execution metadata
-
-        Raises:
-            asyncio.TimeoutError: If execution exceeds timeout
-            Exception: Any error from the TradingAgents pipeline
+        Returns a dict with final_state, decision, the models each role used,
+        token usage and per-agent timings.
         """
         effective_timeout = timeout or self.default_timeout
         missing = self.missing_api_keys(models)
         if missing:
-            raise ValueError("No API key configured for " + ", ".join(missing))
+            raise MissingKeyError("No API key configured for " + ", ".join(missing))
         role_models = self.resolve_role_models(models)
         config = self._build_config(
             role_models,
@@ -291,56 +288,52 @@ class TradingAgentsService:
             "market", "social", "news", "fundamentals"
         ]
 
+        agent_models = {
+            agent: (model, self._resolve_provider(model))
+            for role, model in role_models.items()
+            for agent in AGENTS_FOR_ROLE.get(role, ())
+        }
+        tracker = TokenUsageTracker(agent_models)
+        timer = StepTimer()
+        stop = threading.Event()
+        self._stop_flags[job_id] = stop
+
+        def _on_step(node: str, update: dict) -> None:
+            agent = agent_for_node(node)
+            if agent:
+                timer.step(agent)
+            if on_step is not None:
+                try:
+                    on_step(node, update)
+                except Exception:  # progress reporting must never fail the run
+                    logger.exception("[%s] Step callback failed for %s", job_id, node)
+
         logger.info(
             "[%s] Starting TradingAgents execution for %s with models %s",
             job_id,
             ticker,
-            models,
+            role_models,
         )
 
         def _run_sync():
-            t0 = time.monotonic()
-            logger.info(
-                "[%s] Initializing TradingAgentsGraph for %s", job_id, ticker
-            )
-
             graph = TradingAgentsGraph(
                 selected_analysts=selected_analysts,
                 config=config,
             )
-            logger.info(
-                "[%s] TradingAgentsGraph initialized in %.2fs",
-                job_id,
-                time.monotonic() - t0,
-            )
-
             self._active_jobs[job_id] = graph
-
-            if progress_callback:
-                progress_callback(0.1, "graph_initialized")
-
-            logger.info("[%s] Starting graph propagation for %s", job_id, ticker)
-            if progress_callback:
-                progress_callback(0.2, "propagation_started")
-
             t_prop = time.monotonic()
-            final_state, decision = graph.propagate(ticker, analysis_date or "today")
-            elapsed = time.monotonic() - t_prop
-
-            logger.info(
-                "[%s] Graph propagation completed in %.2fs for %s",
-                job_id,
-                elapsed,
+            final_state, decision = graph.propagate(
                 ticker,
+                analysis_date or "today",
+                user_context=user_context,
+                on_step=_on_step,
+                should_stop=stop.is_set,
+                callbacks=[tracker],
             )
-            if progress_callback:
-                progress_callback(1.0, "propagation_completed")
-
             return {
-                "graph": graph,
                 "final_state": final_state,
                 "decision": decision,
-                "elapsed": elapsed,
+                "elapsed": time.monotonic() - t_prop,
             }
 
         t_start = time.monotonic()
@@ -350,8 +343,11 @@ class TradingAgentsService:
                 timeout=effective_timeout,
             )
         except asyncio.TimeoutError:
+            # The worker thread cannot be killed; tell it to stop at the next
+            # step so it does not keep calling models for a failed run.
+            stop.set()
             logger.error(
-                "[%s] Analysis timed out after %ds for %s",
+                "[%s] Analysis timed out after %ds for %s; asked the run to stop",
                 job_id,
                 effective_timeout,
                 ticker,
@@ -359,15 +355,21 @@ class TradingAgentsService:
             raise asyncio.TimeoutError(
                 f"TradingAgents analysis timed out after {effective_timeout}s"
             )
+        except asyncio.CancelledError:
+            stop.set()
+            raise
         finally:
             total_elapsed = time.monotonic() - t_start
             self._active_jobs.pop(job_id, None)
+            self._stop_flags.pop(job_id, None)
+            self.last_usage[job_id] = (tracker.summary(), dict(timer.seconds))
             logger.info(
-                "[%s] Analysis execution completed in %.2fs total",
+                "[%s] Analysis execution finished in %.2fs total",
                 job_id,
                 total_elapsed,
             )
 
+        usage, timings = self.last_usage.pop(job_id)
         return {
             "job_id": job_id,
             "final_state": result["final_state"],
@@ -376,15 +378,22 @@ class TradingAgentsService:
             "selected_models": models,
             "role_models": role_models,
             "models_used": self.models_report(role_models),
+            "token_usage": usage,
+            "agent_timings": timings,
             "execution_time_seconds": round(result.get("elapsed", total_elapsed), 2),
             "total_time_seconds": round(total_elapsed, 2),
         }
 
+    def take_usage(self, job_id: str) -> tuple[dict, dict]:
+        """Token usage and timings of a run that ended with an error."""
+        return self.last_usage.pop(job_id, ({}, {}))
+
     async def cancel_analysis(self, job_id: str) -> bool:
-        """Cancel a running analysis."""
-        graph = self._active_jobs.get(job_id)
-        if graph is None:
+        """Ask a running analysis to stop at its next step."""
+        stop = self._stop_flags.get(job_id)
+        if stop is None:
             return False
+        stop.set()
         logger.info("[%s] Cancellation requested", job_id)
         return True
 
