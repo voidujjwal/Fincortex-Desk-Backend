@@ -40,6 +40,8 @@ AGENT_NAMES = {
 class AnalysisService:
     """Service that orchestrates analysis execution."""
 
+    USER_EDITABLE_PROFILE_FIELDS = frozenset({"full_name", "avatar_url"})
+
     def __init__(
         self,
         settings: Optional[Settings] = None,
@@ -546,9 +548,13 @@ class AnalysisService:
         """Update user profile."""
         from app.database.repositories.profile_repo import ProfileRepository
 
+        # Only user-editable fields; plan and identity columns are server-owned.
+        data = {k: v for k, v in data.items() if k in self.USER_EDITABLE_PROFILE_FIELDS}
         repo = ProfileRepository(self.supabase)
         existing = await repo.get_by_user_id(user_id)
         if existing:
+            if not data:
+                return existing
             return await repo.update(existing["id"], data)
         return None
 
