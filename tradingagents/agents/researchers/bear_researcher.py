@@ -42,6 +42,13 @@ Conversation history of the debate: {history}
 Last bull argument: {current_response}
 Reflections from similar situations and lessons learned: {past_memory_str}
 Use this information to deliver a compelling bear argument, refute the bull's claims, and engage in a dynamic debate that demonstrates the risks and weaknesses of investing in the stock. You must also address reflections and learn from lessons and mistakes you made in the past.
+
+Finish your response with these lines, exactly in this format, after your argument:
+CONVICTION: NN%   (how strongly the evidence supports the bear case, 0-100)
+KEY ARGUMENTS:
+- one short sentence, under 12 words
+- one short sentence, under 12 words
+- one short sentence, under 12 words
 """
 
         response = llm.invoke(prompt)
