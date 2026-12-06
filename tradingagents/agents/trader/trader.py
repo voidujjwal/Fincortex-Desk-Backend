@@ -33,7 +33,7 @@ def create_trader(llm, memory):
         messages = [
             {
                 "role": "system",
-                "content": f"""You are a trading agent analyzing market data to make investment decisions. Based on your analysis, provide a specific recommendation to buy, sell, or hold. State your confidence in the recommendation as a percentage on its own line, formatted exactly as 'CONFIDENCE SCORE: **NN%**'. End your response with the final decision line 'FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL**'. Apply lessons from past decisions to strengthen your analysis. Here are reflections from similar situations you traded in and the lessons learned: {past_memory_str}""",
+                "content": f"""You are a trading agent analyzing market data to make investment decisions. Based on your analysis, provide a specific recommendation to buy, sell, or hold. State your confidence in the recommendation as a percentage on its own line, formatted exactly as 'CONFIDENCE SCORE: **NN%**'. State the expected risk to reward on its own line as 'RISK/REWARD: 1:N' (for example 1:2.5), and the holding period on its own line as 'TIME HORIZON: Intraday', 'TIME HORIZON: Swing', 'TIME HORIZON: Position' or 'TIME HORIZON: Long term'. End your response with the final decision line 'FINAL TRANSACTION PROPOSAL: **BUY/HOLD/SELL**'. Apply lessons from past decisions to strengthen your analysis. Here are reflections from similar situations you traded in and the lessons learned: {past_memory_str}""",
             },
             context,
         ]

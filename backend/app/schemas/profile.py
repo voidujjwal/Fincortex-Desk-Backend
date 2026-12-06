@@ -15,6 +15,11 @@ class ProfileResponse(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    plan: Optional[str] = None
+    """Fields a user may change on their own profile.
+
+    `plan` is deliberately absent: it is billing state and must only be
+    changed server-side, never by the user.
+    """
+
     full_name: Optional[str] = None
     avatar_url: Optional[str] = None

@@ -17,6 +17,13 @@ class AnalysisRepository(BaseRepository):
             return result.data[0]
         return None
 
+    async def get_owner(self, job_id: str) -> Optional[str]:
+        """Return the user id that owns an analysis, or None if it does not exist."""
+        result = self._table.select("user_id").eq("id", job_id).limit(1).execute()
+        if result.data:
+            return result.data[0].get("user_id")
+        return None
+
     async def list_by_user(
         self, user_id: str, page: int = 1, page_size: int = 20
     ) -> list:

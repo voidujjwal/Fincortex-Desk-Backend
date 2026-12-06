@@ -71,29 +71,30 @@ class TradingAgentsGraph:
             exist_ok=True,
         )
 
-        # Initialize LLMs with provider-specific thinking configuration
-        llm_kwargs = self._get_provider_kwargs()
-
-        # Add callbacks to kwargs if provided (passed to LLM constructor)
-        if self.callbacks:
-            llm_kwargs["callbacks"] = self.callbacks
-
-        deep_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["deep_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+        # Shared quick/deep LLMs, used by any role without its own model.
+        self._llm_cache: Dict[Tuple[str, str, str], Any] = {}
+        self.deep_thinking_llm = self._make_llm(
+            self.config["llm_provider"],
+            self.config["deep_think_llm"],
+            self.config.get("backend_url"),
         )
-        quick_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["quick_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
+        self.quick_thinking_llm = self._make_llm(
+            self.config["llm_provider"],
+            self.config["quick_think_llm"],
+            self.config.get("backend_url"),
         )
 
-        self.deep_thinking_llm = deep_client.get_llm()
-        self.quick_thinking_llm = quick_client.get_llm()
-        
+        # Optional per-role models: config["role_llms"] maps a role name to
+        # {"provider", "model", "backend_url"}. Each role then runs on its own
+        # model, and roles may use different providers.
+        self.role_llms: Dict[str, Any] = {}
+        for role, spec in (self.config.get("role_llms") or {}).items():
+            if not spec or not spec.get("model") or not spec.get("provider"):
+                continue
+            self.role_llms[role] = self._make_llm(
+                spec["provider"], spec["model"], spec.get("backend_url")
+            )
+
         # Initialize memories
         self.bull_memory = FinancialSituationMemory("bull_memory", self.config)
         self.bear_memory = FinancialSituationMemory("bear_memory", self.config)
@@ -119,11 +120,14 @@ class TradingAgentsGraph:
             self.invest_judge_memory,
             self.portfolio_manager_memory,
             self.conditional_logic,
+            role_llms=self.role_llms,
         )
 
         self.propagator = Propagator()
-        self.reflector = Reflector(self.quick_thinking_llm)
-        self.signal_processor = SignalProcessor(self.quick_thinking_llm)
+        self.reflector = Reflector(self.role_llms.get("reflector", self.quick_thinking_llm))
+        self.signal_processor = SignalProcessor(
+            self.role_llms.get("signal_processor", self.quick_thinking_llm)
+        )
 
         # State tracking
         self.curr_state = None
@@ -133,10 +137,23 @@ class TradingAgentsGraph:
         # Set up the graph
         self.graph = self.graph_setup.setup_graph(selected_analysts)
 
-    def _get_provider_kwargs(self) -> Dict[str, Any]:
+    def _make_llm(self, provider: str, model: str, base_url: Optional[str] = None):
+        """One chat model per (provider, model, base_url), reused across roles."""
+        key = (provider.lower(), model, base_url or "")
+        if key not in self._llm_cache:
+            llm_kwargs = self._get_provider_kwargs(provider)
+            if self.callbacks:
+                llm_kwargs["callbacks"] = self.callbacks
+            client = create_llm_client(
+                provider=provider, model=model, base_url=base_url, **llm_kwargs
+            )
+            self._llm_cache[key] = client.get_llm()
+        return self._llm_cache[key]
+
+    def _get_provider_kwargs(self, provider: Optional[str] = None) -> Dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""
         kwargs = {}
-        provider = self.config.get("llm_provider", "").lower()
+        provider = (provider or self.config.get("llm_provider", "")).lower()
 
         if provider == "google":
             thinking_level = self.config.get("google_thinking_level")

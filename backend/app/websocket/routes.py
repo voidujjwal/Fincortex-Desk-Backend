@@ -3,10 +3,10 @@
 import json
 import asyncio
 from typing import Optional
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Query
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, status
 
 from app.websocket import ws_manager
-from app.auth import get_current_user
+from app.auth.stream_tickets import redeem_ticket
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
 
@@ -15,7 +15,7 @@ router = APIRouter(prefix="/ws", tags=["websocket"])
 async def websocket_endpoint(
     websocket: WebSocket,
     job_id: str,
-    user: dict = Depends(get_current_user),
+    ticket: Optional[str] = Query(default=None),
 ):
     """WebSocket endpoint for streaming analysis updates.
 
@@ -26,6 +26,12 @@ async def websocket_endpoint(
     - Errors: error messages when agents fail
     - Completion: final completion message when analysis finishes
     """
+    # Same one-time ticket as the SSE stream (POST /api/analysis/{job_id}/stream-ticket),
+    # which is only issued to the analysis owner.
+    if redeem_ticket(ticket, job_id) is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await ws_manager.connect(job_id, websocket)
     try:
         while True:
