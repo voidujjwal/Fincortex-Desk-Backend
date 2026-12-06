@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 from typing import AsyncIterator, Optional
 
+import httpx
 from fastapi import HTTPException
 
 from app.config.settings import Settings, get_settings
@@ -75,6 +76,7 @@ MODEL_IDS = frozenset(m["id"] for m in MODEL_CATALOG)
 
 
 EVENT_MESSAGE_LIMIT = 8000
+EVENT_INSERT_ATTEMPTS = 3
 STREAM_POLL_SECONDS = 1.5
 NOTES_LIMIT = 1000
 
@@ -850,10 +852,20 @@ class AnalysisService:
             "progress": progress,
             "timestamp": timestamp or utc_now().isoformat(),
         }
-        try:
-            await self.event_repo.insert(row)
-        except Exception as exc:
-            logger.error("[%s] Failed to insert event: %s", job_id, exc)
+        for attempt in range(EVENT_INSERT_ATTEMPTS):
+            try:
+                await self.event_repo.insert(row)
+                break
+            except (OSError, httpx.TransportError) as exc:
+                # Transient socket errors (EAGAIN, resets) when several
+                # threads share the client: try again shortly.
+                if attempt + 1 == EVENT_INSERT_ATTEMPTS:
+                    logger.error("[%s] Failed to insert event: %s", job_id, exc)
+                else:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+            except Exception as exc:
+                logger.error("[%s] Failed to insert event: %s", job_id, exc)
+                break
         try:
             await ws_manager.send_to_job(job_id, sse_payload(row))
         except Exception:

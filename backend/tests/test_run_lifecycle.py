@@ -112,6 +112,20 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         events = [(e["agent"], e["status"]) for e in await svc.event_repo.get_by_analysis_id(job["job_id"])]
         self.assertEqual(events[:3], [("system", "running"), ("technical", "running"), ("technical", "completed")])
 
+    async def test_event_insert_retried_after_a_socket_error(self):
+        svc = make_service()
+        real_insert = svc.event_repo.insert
+        failures = [BlockingIOError(35, "Resource temporarily unavailable")]
+
+        async def flaky(row):
+            if failures:
+                raise failures.pop()
+            await real_insert(row)
+
+        svc.event_repo.insert = flaky
+        await svc._emit_event("job-1", "system", "running", "Starting", 0.0)
+        self.assertEqual(len(svc.event_repo.rows), 1)
+
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_interrupted_runs_failed_and_refunded(self):
