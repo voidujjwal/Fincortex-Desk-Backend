@@ -143,7 +143,12 @@ def debate_winner(judge_text: Any) -> Optional[str]:
     m = _last(r"DEBATE\s+WINNER\s*:\s*(BULL|BEAR|NEITHER)\b", t)
     if m:
         return {"BULL": "bull", "BEAR": "bear", "NEITHER": "tie"}[m.group(1).upper()]
-    m = _last(r"\bRECOMMENDATION\s*:?\s*(?:IS\s+(?:TO\s+)?)?(BUY|SELL|HOLD)\b", t)
+    # "Recommendation: Sell", "recommendation is Buy", "recommendation for
+    # TSLA is Sell", "decision: BUY".
+    m = _last(
+        r"\b(?:RECOMMENDATION|DECISION)(?:\s+FOR\s+[A-Z0-9.\-]+)?\s*(?::|\s+IS\b)\s*(?:TO\s+)?(BUY|SELL|HOLD)\b",
+        t,
+    )
     if m:
         return {"BUY": "bull", "SELL": "bear", "HOLD": "tie"}[m.group(1).upper()]
     return None
