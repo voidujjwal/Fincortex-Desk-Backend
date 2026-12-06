@@ -2,7 +2,7 @@
 
 from fastapi import APIRouter, Depends, Request
 
-from app.auth import get_current_user
+from app.auth import get_current_user, user_id_of
 from app.schemas import (
     NewsResponse,
     InterestRequest,
@@ -33,10 +33,12 @@ async def get_news(
 ):
     """Get the personalized news feed for the current user.
 
-    refresh=true forces a fresh yfinance fetch for the user's interests.
+    refresh=true asks for a fresh fetch. It is honoured at most once every
+    few minutes per user; sooner requests get the cached feed.
     """
-    user_id = user.get("id", user.get("sub", "unknown"))
-    return await service.get_news_for_user(user_id, force=refresh)
+    user_id = user_id_of(user)
+    force = refresh and service.allow_manual_refresh(user_id)
+    return await service.get_news_for_user(user_id, force=force)
 
 
 @router.post("/interests", response_model=InterestResponse)
@@ -46,7 +48,7 @@ async def add_interest(
     user: dict = Depends(get_current_user),
 ):
     """Register a stock as an interest (watchlist add or research)."""
-    user_id = user.get("id", user.get("sub", "unknown"))
+    user_id = user_id_of(user)
     result = await service.add_interest(user_id, body.ticker, body.market, body.source)
     return InterestResponse(ok=result is not None, ticker=body.ticker.upper())
 
@@ -58,7 +60,7 @@ async def sync_interests(
     user: dict = Depends(get_current_user),
 ):
     """Bulk-register interests (first-load seed from the default watchlist)."""
-    user_id = user.get("id", user.get("sub", "unknown"))
+    user_id = user_id_of(user)
     items = [
         {"ticker": t.ticker, "market": t.market, "source": t.source}
         for t in body.tickers
@@ -74,6 +76,6 @@ async def remove_interest(
     user: dict = Depends(get_current_user),
 ):
     """Remove a stock from the user's interests."""
-    user_id = user.get("id", user.get("sub", "unknown"))
+    user_id = user_id_of(user)
     await service.remove_interest(user_id, ticker)
     return InterestResponse(ok=True, ticker=ticker.upper())

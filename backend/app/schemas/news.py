@@ -1,8 +1,13 @@
 """Pydantic schemas for the personalized news feed."""
 
-from typing import List, Optional
+import re
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.schemas.analysis import TICKER_PATTERN
+
+MAX_INTERESTS = 100
 
 
 class NewsItemSchema(BaseModel):
@@ -31,23 +36,27 @@ class NewsResponse(BaseModel):
 class InterestRequest(BaseModel):
     """Add an interest for the current user."""
 
-    ticker: str = Field(..., min_length=1, max_length=10)
-    market: str = Field(default="US", description="US | India | Crypto | Forex")
-    source: str = Field(default="watchlist", description="watchlist | research")
+    ticker: str = Field(..., min_length=1, max_length=15)
+    market: Literal["US", "India", "Crypto", "Forex"] = "US"
+    source: Literal["watchlist", "research"] = "watchlist"
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def _ticker(cls, v):
+        v = str(v or "").strip().upper()
+        if not re.fullmatch(TICKER_PATTERN, v):
+            raise ValueError("Use a ticker like AAPL, BRK.B, INFY.NS, BTC-USD or ^GSPC")
+        return v
 
 
-class InterestSyncItem(BaseModel):
+class InterestSyncItem(InterestRequest):
     """One ticker in a bulk interest sync."""
-
-    ticker: str = Field(..., min_length=1, max_length=10)
-    market: str = Field(default="US")
-    source: str = Field(default="watchlist")
 
 
 class InterestSyncRequest(BaseModel):
     """Bulk sync of interests (first-load seed)."""
 
-    tickers: List[InterestSyncItem] = []
+    tickers: List[InterestSyncItem] = Field(default_factory=list, max_length=MAX_INTERESTS)
 
 
 class InterestResponse(BaseModel):
