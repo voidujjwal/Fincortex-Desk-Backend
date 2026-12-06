@@ -164,6 +164,16 @@ class AnalysisService:
 
         return {"job_id": job_id, "status": "pending"}
 
+    async def is_owner(self, job_id: str, user_id: str) -> bool:
+        """True when the analysis exists and belongs to this user."""
+        if not user_id:
+            return False
+        try:
+            owner = await self.analysis_repo.get_owner(job_id)
+        except Exception:
+            return False
+        return owner is not None and str(owner) == user_id
+
     async def get_analysis(self, job_id: str) -> Optional[dict]:
         """Get the complete analysis report mapped for frontend compatibility."""
         result = await self.analysis_repo.get_by_job_id(job_id)
