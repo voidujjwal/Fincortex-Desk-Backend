@@ -17,7 +17,8 @@ from app.schemas import (
     UsageResponse,
 )
 from app.services.analysis_service import AnalysisService
-from app.auth import get_current_user
+from app.auth import get_current_user, user_id_of
+from app.auth.stream_tickets import issue_ticket, redeem_ticket, TICKET_TTL_SECONDS
 
 router = APIRouter(tags=["analysis"])
 
@@ -84,19 +85,44 @@ async def get_analysis(
     service: AnalysisService = Depends(get_analysis_service),
     user: dict = Depends(get_current_user),
 ):
-    """Get the complete analysis report."""
+    """Get the complete analysis report. Only its owner can read it."""
+    if not await service.is_owner(job_id, user_id_of(user)):
+        raise HTTPException(status_code=404, detail="Analysis not found")
     result = await service.get_analysis(job_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Analysis not found")
     return result
 
 
+@router.post("/analysis/{job_id}/stream-ticket")
+async def create_stream_ticket(
+    job_id: str,
+    service: AnalysisService = Depends(get_analysis_service),
+    user: dict = Depends(get_current_user),
+):
+    """Trade the bearer token for a one-time ticket to open the SSE stream."""
+    user_id = user_id_of(user)
+    if not await service.is_owner(job_id, user_id):
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return {"ticket": issue_ticket(job_id, user_id), "expires_in": TICKET_TTL_SECONDS}
+
+
 @router.get("/analysis/{job_id}/stream")
 async def stream_analysis(
     job_id: str,
+    ticket: Optional[str] = Query(default=None),
     service: AnalysisService = Depends(get_analysis_service),
 ):
-    """Server-Sent Events (SSE) streaming endpoint."""
+    """Server-Sent Events (SSE) streaming endpoint.
+
+    Requires a ticket from POST /analysis/{job_id}/stream-ticket, because
+    EventSource cannot send an Authorization header.
+    """
+    user_id = redeem_ticket(ticket, job_id)
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Stream ticket is missing or expired")
+    if not await service.is_owner(job_id, user_id):
+        raise HTTPException(status_code=404, detail="Analysis not found")
     from fastapi.responses import StreamingResponse
     import json
     import asyncio
