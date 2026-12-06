@@ -22,6 +22,7 @@ from app.websocket import ws_manager
 # Import routes
 from app.api.routes.analysis_routes import router as analysis_router
 from app.api.routes.news_routes import router as news_router
+from app.api.routes.public_routes import router as public_router
 from app.websocket.routes import router as websocket_router
 
 
@@ -92,6 +93,7 @@ def create_app() -> FastAPI:
     # Routes
     app.include_router(analysis_router, prefix="/api")
     app.include_router(news_router, prefix="/api")
+    app.include_router(public_router, prefix="/api")
     app.include_router(websocket_router, prefix="/ws")
 
     # Health check
