@@ -36,17 +36,34 @@ LIGHT_COLUMNS = (
 )
 RICH_COLUMNS = (
     "ticker,market,decision,confidence,risk_level,execution_time,completed_at,"
-    "selected_models,trader,debate,agent_outputs"
+    "selected_models,trader,debate,agent_outputs,judge_decision,"
+    "risk_manager_decision,agent_timings"
 )
+SHOWCASE_CANDIDATES = 20
+
+# agent_timings keys for each part of the replay
+TIMING_KEYS = {
+    "technical": "technical",
+    "social": "social",
+    "news": "news",
+    "fundamental": "fundamental",
+    "bull": "debate_bull",
+    "bear": "debate_bear",
+    "judge": "research_manager",
+    "trader": "trader",
+    "risk": ("risk_aggressive", "risk_neutral", "risk_conservative"),
+    "portfolio_manager": "risk_manager",
+}
 
 BULLISH = {"BUY", "OVERWEIGHT", "STRONG BUY"}
 BEARISH = {"SELL", "UNDERWEIGHT", "STRONG SELL"}
 
+# In the order the graph runs them.
 AGENT_LABELS = {
     "technical": "Technical analyst",
-    "fundamental": "Fundamentals analyst",
-    "news": "News analyst",
     "social": "Social analyst",
+    "news": "News analyst",
+    "fundamental": "Fundamentals analyst",
 }
 
 
@@ -113,6 +130,33 @@ def _excerpt(text: str, limit: int = 220) -> str:
         return out
     cut = out[:limit].rsplit(" ", 1)[0]
     return cut.rstrip(",;:") + "…"
+
+
+def _looks_like_tool_calls(text: str) -> bool:
+    """Some models write fake tool calls instead of prose ({"tool": ...})."""
+    t = (text or "").lstrip()
+    return t.startswith("{") and '"tool"' in t[:200]
+
+
+def _prose(*candidates: Any) -> str:
+    """The first candidate that is real prose, not empty or tool-call text."""
+    for c in candidates:
+        if isinstance(c, str) and c.strip() and not _looks_like_tool_calls(c):
+            return c
+    return ""
+
+
+def _timings(raw: Any) -> Optional[dict]:
+    """Seconds per replay step, or None when the run did not record them."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    out: dict[str, float] = {}
+    for step, keys in TIMING_KEYS.items():
+        keys = keys if isinstance(keys, tuple) else (keys,)
+        vals = [float(raw[k]) for k in keys if isinstance(raw.get(k), (int, float))]
+        if vals:
+            out[step] = round(sum(vals), 1)
+    return out or None
 
 
 def _models(selected: Any) -> list[str]:
@@ -225,71 +269,92 @@ class LandingService:
         }
 
     def _showcase(self) -> Optional[dict]:
-        """The latest completed run with real agent reports and a debate.
+        """The most complete recent run, ready to replay on the landing page.
 
-        Values an agent did not state (conviction, key arguments, risk/reward,
-        horizon) come through as None or [] and the page leaves them out.
+        Among the latest completed runs, picks the newest one with the most
+        parts written (four analyst reports, both debate sides, the research
+        manager, the trader and the portfolio manager), so a partial run never
+        stands in for how the desk works. Values an agent did not state come
+        through as None or [] and the page leaves them out.
         """
         rows = (
             self.supabase.table("analyses")
             .select(RICH_COLUMNS)
             .eq("status", "completed")
             .order("completed_at", desc=True)
-            .limit(10)
+            .limit(SHOWCASE_CANDIDATES)
             .execute()
             .data
             or []
         )
+        best: Optional[dict] = None
+        best_score = 0
         for r in rows:
-            debate = r.get("debate") or {}
-            outputs = r.get("agent_outputs") or {}
-            bull = debate.get("bull") or {}
-            bear = debate.get("bear") or {}
-            if not outputs or not (bull.get("content") and bear.get("content")):
+            built = self._build_showcase(r)
+            if not built:
                 continue
-            agents = []
-            for key, label in AGENT_LABELS.items():
-                out = outputs.get(key)
-                if not isinstance(out, dict) or not out.get("content"):
-                    continue
-                agents.append({
-                    "key": key,
-                    "label": label,
-                    "model": _short_model(out.get("model") or ""),
-                    "excerpt": _excerpt(out.get("content", "")),
-                })
-            if not agents:
+            score = built.pop("_score")
+            if score > best_score:  # rows are newest first, so ties keep the newest
+                best, best_score = built, score
+        return best
+
+    def _build_showcase(self, r: dict) -> Optional[dict]:
+        debate = r.get("debate") or {}
+        outputs = r.get("agent_outputs") or {}
+        bull = debate.get("bull") or {}
+        bear = debate.get("bear") or {}
+        if not outputs or not (bull.get("content") and bear.get("content")):
+            return None
+        agents = []
+        for key, label in AGENT_LABELS.items():
+            out = outputs.get(key)
+            if not isinstance(out, dict) or not out.get("content"):
                 continue
-            trader = r.get("trader") or {}
-            return {
-                "ticker": (r.get("ticker") or "").upper(),
-                "market": (r.get("market") or "US").upper(),
-                "decision": (r.get("decision") or "").upper(),
-                "stance": _stance(r.get("decision")),
-                "confidence": r.get("confidence"),
-                "risk_level": r.get("risk_level"),
-                "runtime_s": round(float(r["execution_time"])) if r.get("execution_time") else None,
-                "completed_at": r.get("completed_at"),
-                "models": [_short_model(m) for m in _models(r.get("selected_models"))],
-                "agents": agents,
-                "bull": {
-                    "confidence": bull.get("confidence"),
-                    "arguments": (bull.get("arguments") or [])[:4],
-                    "excerpt": _excerpt(bull.get("content") or "", 260),
-                },
-                "bear": {
-                    "confidence": bear.get("confidence"),
-                    "arguments": (bear.get("arguments") or [])[:4],
-                    "excerpt": _excerpt(bear.get("content") or "", 260),
-                },
-                "winner": debate.get("winner"),
-                "trader": {
-                    "reasoning": _excerpt(trader.get("reasoning") or "", 320),
-                    "risk_reward": trader.get("riskReward"),
-                    "horizon": trader.get("timeHorizon"),
-                },
-            }
-        return None
+            agents.append({
+                "key": key,
+                "label": label,
+                "model": _short_model(out.get("model") or ""),
+                "excerpt": _excerpt(out.get("content", "")),
+            })
+        if not agents:
+            return None
+        trader = r.get("trader") or {}
+        trader_text = _prose(trader.get("reasoning"), trader.get("plan"))
+        judge_text = _prose(debate.get("judgeDecision"), r.get("judge_decision"))
+        pm_text = _prose(r.get("risk_manager_decision"))
+        score = len(agents) + 2 + bool(judge_text) + bool(trader_text) + bool(pm_text)
+        return {
+            "_score": score,
+            "ticker": (r.get("ticker") or "").upper(),
+            "market": (r.get("market") or "US").upper(),
+            "decision": (r.get("decision") or "").upper(),
+            "stance": _stance(r.get("decision")),
+            "confidence": r.get("confidence"),
+            "risk_level": r.get("risk_level"),
+            "runtime_s": round(float(r["execution_time"])) if r.get("execution_time") else None,
+            "completed_at": r.get("completed_at"),
+            "models": [_short_model(m) for m in _models(r.get("selected_models"))],
+            "agents": agents,
+            "bull": {
+                "confidence": bull.get("confidence"),
+                "arguments": (bull.get("arguments") or [])[:4],
+                "excerpt": _excerpt(bull.get("content") or "", 260),
+            },
+            "bear": {
+                "confidence": bear.get("confidence"),
+                "arguments": (bear.get("arguments") or [])[:4],
+                "excerpt": _excerpt(bear.get("content") or "", 260),
+            },
+            "winner": debate.get("winner"),
+            "judge": {"excerpt": _excerpt(judge_text, 260)} if judge_text else None,
+            "trader": {
+                "reasoning": _excerpt(trader_text, 320),
+                "risk_reward": trader.get("riskReward"),
+                "horizon": trader.get("timeHorizon"),
+            },
+            "portfolio_manager": {"excerpt": _excerpt(pm_text, 260)} if pm_text else None,
+            "timings": _timings(r.get("agent_timings")),
+        }
 
     # ------------------------------------------------------------------ #
 
