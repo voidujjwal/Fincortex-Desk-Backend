@@ -615,6 +615,12 @@ class AnalysisService:
 
             final_state = result["final_state"]
             decision = result.get("decision")
+
+            # Record the model each role actually ran on before the stored
+            # views (which name each agent's model) are built.
+            await self.analysis_repo.update(
+                job_id, {"selected_models": result.get("models_used") or models}
+            )
             exec_time = result.get("execution_time_seconds", 0)
             total_time = result.get("total_time_seconds", 0)
 
@@ -640,8 +646,6 @@ class AnalysisService:
             await self.analysis_repo.update(job_id, {
                 "status": "completed",
                 "decision": decision,
-                # The model each role actually ran on, keyed as the UI reads it.
-                "selected_models": result.get("models_used") or models,
                 "summary": str(final_state.get("final_trade_decision") or decision or "")[:1000],
                 "execution_time": round(exec_time, 2),
                 "completed_at": utc_now().isoformat(),

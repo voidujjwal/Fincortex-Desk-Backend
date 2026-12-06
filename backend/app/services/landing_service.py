@@ -225,13 +225,17 @@ class LandingService:
         }
 
     def _showcase(self) -> Optional[dict]:
+        """The latest completed run with real agent reports and a debate.
+
+        Values an agent did not state (conviction, key arguments, risk/reward,
+        horizon) come through as None or [] and the page leaves them out.
+        """
         rows = (
             self.supabase.table("analyses")
             .select(RICH_COLUMNS)
             .eq("status", "completed")
-            .not_.is_("confidence", "null")
             .order("completed_at", desc=True)
-            .limit(6)
+            .limit(10)
             .execute()
             .data
             or []
@@ -241,7 +245,7 @@ class LandingService:
             outputs = r.get("agent_outputs") or {}
             bull = debate.get("bull") or {}
             bear = debate.get("bear") or {}
-            if not outputs or not bull.get("arguments"):
+            if not outputs or not (bull.get("content") and bear.get("content")):
                 continue
             agents = []
             for key, label in AGENT_LABELS.items():
@@ -251,9 +255,11 @@ class LandingService:
                 agents.append({
                     "key": key,
                     "label": label,
-                    "model": _short_model(out.get("model", "")),
+                    "model": _short_model(out.get("model") or ""),
                     "excerpt": _excerpt(out.get("content", "")),
                 })
+            if not agents:
+                continue
             trader = r.get("trader") or {}
             return {
                 "ticker": (r.get("ticker") or "").upper(),
@@ -268,17 +274,17 @@ class LandingService:
                 "agents": agents,
                 "bull": {
                     "confidence": bull.get("confidence"),
-                    "arguments": bull.get("arguments", [])[:4],
-                    "excerpt": _excerpt(bull.get("content", ""), 260),
+                    "arguments": (bull.get("arguments") or [])[:4],
+                    "excerpt": _excerpt(bull.get("content") or "", 260),
                 },
                 "bear": {
                     "confidence": bear.get("confidence"),
-                    "arguments": bear.get("arguments", [])[:4],
-                    "excerpt": _excerpt(bear.get("content", ""), 260),
+                    "arguments": (bear.get("arguments") or [])[:4],
+                    "excerpt": _excerpt(bear.get("content") or "", 260),
                 },
                 "winner": debate.get("winner"),
                 "trader": {
-                    "reasoning": _excerpt(trader.get("reasoning", ""), 320),
+                    "reasoning": _excerpt(trader.get("reasoning") or "", 320),
                     "risk_reward": trader.get("riskReward"),
                     "horizon": trader.get("timeHorizon"),
                 },
