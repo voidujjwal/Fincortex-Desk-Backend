@@ -50,6 +50,7 @@ class RiskDebateState(TypedDict):
 class AgentState(MessagesState):
     company_of_interest: Annotated[str, "Company that we are interested in trading"]
     trade_date: Annotated[str, "What date we are trading at"]
+    user_context: Annotated[str, "Horizon and notes from the person who asked for the analysis"]
 
     sender: Annotated[str, "Agent that sent this message"]
 
