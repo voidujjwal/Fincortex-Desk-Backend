@@ -2,6 +2,7 @@
 
 from typing import Optional, List
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class WatchlistRepository(BaseRepository):
@@ -12,7 +13,7 @@ class WatchlistRepository(BaseRepository):
 
     async def get_by_user_id(self, user_id: str) -> List[dict]:
         """Fetch all watchlist items for a user."""
-        result = self._table.select("*").eq("user_id", user_id).execute()
+        result = await run_query(self._table.select("*").eq("user_id", user_id))
         return result.data or []
 
     async def add_item(self, user_id: str, ticker: str) -> dict:

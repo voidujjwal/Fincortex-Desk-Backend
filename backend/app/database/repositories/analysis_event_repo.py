@@ -2,6 +2,7 @@
 
 from typing import Optional
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class AnalysisEventRepository(BaseRepository):
@@ -12,10 +13,10 @@ class AnalysisEventRepository(BaseRepository):
 
     async def get_by_analysis_id(self, analysis_id: str) -> list:
         """Fetch all events for an analysis."""
-        result = self._table.select("*").eq("analysis_id", analysis_id).order("timestamp").execute()
+        result = await run_query(self._table.select("*").eq("analysis_id", analysis_id).order("timestamp"))
         return result.data or []
 
     async def insert_batch(self, events: list) -> list:
         """Insert multiple analysis events."""
-        result = self._table.insert(events).execute()
+        result = await run_query(self._table.insert(events))
         return result.data or []

@@ -2,6 +2,7 @@
 
 from typing import Optional
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class AgentReportRepository(BaseRepository):
@@ -12,10 +13,10 @@ class AgentReportRepository(BaseRepository):
 
     async def get_by_analysis_id(self, analysis_id: str) -> list:
         """Fetch all agent reports for an analysis."""
-        result = self._table.select("*").eq("analysis_id", analysis_id).execute()
+        result = await run_query(self._table.select("*").eq("analysis_id", analysis_id))
         return result.data or []
 
     async def insert_batch(self, reports: list) -> list:
         """Insert multiple agent reports."""
-        result = self._table.insert(reports).execute()
+        result = await run_query(self._table.insert(reports))
         return result.data or []
