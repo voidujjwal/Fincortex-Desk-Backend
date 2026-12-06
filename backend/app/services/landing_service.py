@@ -5,7 +5,7 @@ Builds one payload from real platform activity:
 - the most recent verdicts (ticker, call, confidence, risk, run time),
 - one showcase run (agent models, short excerpts, bull/bear arguments,
   trader reasoning) taken from the latest fully populated analysis,
-- live quotes and a 3-month close series from yfinance,
+- live quotes and six-month close series per ticker from yfinance,
 - recent cached headlines with keyword sentiment.
 
 Results are cached in-process for CACHE_TTL_SECONDS so the public endpoint
@@ -173,8 +173,8 @@ class LandingService:
             if len(tickers) >= QUOTE_LIMIT:
                 break
 
-        quotes = self._quotes(tickers)
-        series = self._series(showcase["ticker"]) if showcase else []
+        quotes, series_by_ticker = self._market(tickers)
+        series = series_by_ticker.get(showcase["ticker"], []) if showcase else []
         news = self._news()
 
         return {
@@ -184,6 +184,7 @@ class LandingService:
             "showcase": showcase,
             "quotes": quotes,
             "series": series,
+            "series_by_ticker": series_by_ticker,
             "news": news,
         }
 
@@ -290,41 +291,35 @@ class LandingService:
     def _yf_symbol(ticker: str) -> str:
         return ticker
 
-    def _quotes(self, tickers: list[str]) -> list[dict]:
+    def _market(self, tickers: list[str]) -> tuple[list[dict], dict[str, list[dict]]]:
+        """One six-month daily history per ticker gives both its quote and its series."""
         if not tickers:
-            return []
+            return [], {}
         try:
             import yfinance as yf
         except ImportError:
-            return []
-        out = []
+            return [], {}
+        quotes: list[dict] = []
+        series: dict[str, list[dict]] = {}
         for t in tickers:
             try:
-                hist = yf.Ticker(self._yf_symbol(t)).history(period="5d", interval="1d")
-                closes = [float(c) for c in hist["Close"].dropna().tolist()]
+                hist = yf.Ticker(self._yf_symbol(t)).history(period="6mo", interval="1d")
+                closes = hist["Close"].dropna()
                 if len(closes) < 2:
                     continue
-                last, prev = closes[-1], closes[-2]
-                out.append({
+                last, prev = float(closes.iloc[-1]), float(closes.iloc[-2])
+                quotes.append({
                     "ticker": t,
                     "price": round(last, 2),
                     "change_pct": round((last - prev) / prev * 100, 2) if prev else 0.0,
                 })
+                series[t] = [
+                    {"date": idx.strftime("%Y-%m-%d"), "close": round(float(c), 2)}
+                    for idx, c in closes.items()
+                ]
             except Exception as exc:  # noqa: BLE001 - one bad symbol must not fail the page
-                logger.info("Quote lookup failed for %s: %s", t, exc)
-        return out
-
-    def _series(self, ticker: str) -> list[dict]:
-        try:
-            import yfinance as yf
-            hist = yf.Ticker(self._yf_symbol(ticker)).history(period="3mo", interval="1d")
-            return [
-                {"date": idx.strftime("%Y-%m-%d"), "close": round(float(c), 2)}
-                for idx, c in hist["Close"].dropna().items()
-            ]
-        except Exception as exc:  # noqa: BLE001
-            logger.info("Series lookup failed for %s: %s", ticker, exc)
-            return []
+                logger.info("Market lookup failed for %s: %s", t, exc)
+        return quotes, series
 
     def _news(self) -> list[dict]:
         try:
