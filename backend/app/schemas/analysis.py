@@ -40,7 +40,7 @@ class AnalysisResponse(BaseModel):
 
 class AnalysisDetail(BaseModel):
     job_id: str
-    user_id: Optional[str] = "dev-user"
+    user_id: Optional[str] = None
     ticker: str
     company_name: Optional[str] = None
     market: Optional[str] = "US"
@@ -66,6 +66,7 @@ class AnalysisDetail(BaseModel):
     risk_manager: Optional[dict] = None
     verdict: Optional[dict] = None
     decision: Optional[str] = None
+    rating: Optional[str] = None  # BUY | OVERWEIGHT | HOLD | UNDERWEIGHT | SELL
     confidence: Optional[float] = None
     risk_score: Optional[float] = None
     risk_level: Optional[str] = None

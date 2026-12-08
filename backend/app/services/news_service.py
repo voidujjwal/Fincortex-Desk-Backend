@@ -33,6 +33,9 @@ _BULLISH_WORDS = (
     "upgrade", "upgraded", "bullish", "growth", "gains", "jump", "jumps",
     "jumped", "high", "higher", "strong", "profit", "profitable", "outperform",
     "dividend", "expansion", "partnership",
+    # inflections whole-word matching would otherwise miss
+    "beating", "surging", "soaring", "upgrades", "gain", "gained", "rallied",
+    "profits", "outperforms", "record high",
 )
 
 _BEARISH_WORDS = (
@@ -42,16 +45,34 @@ _BEARISH_WORDS = (
     "loses", "losing", "pressure", "plunge", "plunges", "lawsuit",
     "regulatory", "lower", "weak", "weakness", "layoff", "layoffs", "fraud",
     "investigation", "bearish", "underperform", "scrutiny",
+    # inflections whole-word matching would otherwise miss
+    "missed", "cutting", "downgrades", "losses", "lawsuits", "plunged",
+    "slump", "slumps", "slumped", "sell-off", "selloff", "warned",
+    "underperforms", "investigations",
 )
 
 
+def _word_pattern(words: tuple[str, ...]) -> "re.Pattern[str]":
+    # Whole words only: "cut" must not match "execute", "high" not "highlight",
+    # "beat" not "upbeat", "sell" not "seller".
+    alternatives = "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in sorted(words, key=len, reverse=True))
+    return re.compile(rf"(?<![a-z0-9])(?:{alternatives})(?![a-z0-9])", re.IGNORECASE)
+
+
+_BULLISH_RE = _word_pattern(_BULLISH_WORDS)
+_BEARISH_RE = _word_pattern(_BEARISH_WORDS)
+
+
 def _keyword_sentiment(text: str) -> str:
-    """Simple keyword-based sentiment: Bullish | Bearish | Neutral."""
+    """Simple keyword-based sentiment: Bullish | Bearish | Neutral.
+
+    Counts whole-word matches of the two word lists in the headline and
+    summary; the larger count wins, a tie is Neutral.
+    """
     if not text:
         return "Neutral"
-    lower = text.lower()
-    bullish_hits = sum(1 for w in _BULLISH_WORDS if w in lower)
-    bearish_hits = sum(1 for w in _BEARISH_WORDS if w in lower)
+    bullish_hits = len(_BULLISH_RE.findall(text))
+    bearish_hits = len(_BEARISH_RE.findall(text))
     if bullish_hits > bearish_hits:
         return "Bullish"
     if bearish_hits > bullish_hits:

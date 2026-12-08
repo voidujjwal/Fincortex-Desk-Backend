@@ -24,10 +24,16 @@ from app.database.repositories.usage_repo import UsageRepository
 from app.queue import AsyncioJobQueue, Job
 from app.services.trading_agents_service import TradingAgentsService
 from app.services.news_service import NewsService
+from app.services import report_parsing as parsing
 from app.utils.helpers import generate_job_id, utc_now
 from app.websocket import ws_manager
 
 logger = logging.getLogger("tradingagents.services")
+
+
+def _model_for(models_sel: dict, key: str) -> Optional[str]:
+    """The model recorded for an agent, or the run's quick model, or None."""
+    return models_sel.get(key) or models_sel.get("quick_think_llm") or None
 
 AGENT_NAMES = {
     "market_report": "technical",
@@ -39,6 +45,8 @@ AGENT_NAMES = {
 
 class AnalysisService:
     """Service that orchestrates analysis execution."""
+
+    USER_EDITABLE_PROFILE_FIELDS = frozenset({"full_name", "avatar_url"})
 
     def __init__(
         self,
@@ -77,6 +85,15 @@ class AnalysisService:
             ticker,
             models,
         )
+
+        missing = self.trading_service.missing_api_keys(models)
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail="These models need an API key the server does not have: "
+                + ", ".join(missing)
+                + ". Pick other models or add the key to the backend .env.",
+            )
 
         plan = await self._get_user_plan(user_id)
         logger.info("Plan check for user %s: %s", user_id, plan)
@@ -192,34 +209,6 @@ class AnalysisService:
         except Exception:
             return []
 
-    @staticmethod
-    def _extract_decision(text: str) -> str:
-        """Map an LLM verdict string to a BUY/SELL/HOLD decision."""
-        t = (text or "").upper()
-        if not t:
-            return "HOLD"
-        for marker in (
-            "FINAL TRANSACTION PROPOSAL",
-            "FINAL TRANSACTION",
-            "RECOMMENDATION:",
-            "RECOMMENDED ACTION",
-            "VERDICT:",
-        ):
-            idx = t.find(marker)
-            if idx != -1:
-                seg = t[idx:idx + 300]
-                if any(w in seg for w in ("SELL", "REDUCE", "TRIM", "EXIT", "UNDERWEIGHT")):
-                    return "SELL"
-                if any(w in seg for w in ("BUY", "ADD", "ACCUMULATE", "OVERWEIGHT")):
-                    return "BUY"
-                if any(w in seg for w in ("HOLD", "NEUTRAL", "EQUAL-WEIGHT", "STAY")):
-                    return "HOLD"
-        if any(w in t for w in ("SELL", "REDUCE", "TRIM", "EXIT", "UNDERWEIGHT")):
-            return "SELL"
-        if any(w in t for w in ("BUY", "ACCUMULATE", "OVERWEIGHT")):
-            return "BUY"
-        return "HOLD"
-
     def _format_analysis_detail(self, result: dict) -> dict:
         """Map backend database records into structured frontend fields."""
         models_sel = result.get("selected_models") or result.get("model_selection") or {}
@@ -234,25 +223,25 @@ class AnalysisService:
         agent_outputs = {
             "technical": {
                 "status": "completed" if m_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("technical", models_sel.get("quick_think_llm", "gpt-5-mini")),
+                "model": _model_for(models_sel, "technical"),
                 "content": m_rep or ("Waiting for technical analysis report..." if status == "running" else ""),
                 "progress": 100 if m_rep else (30 if status == "running" else 0),
             },
             "fundamental": {
                 "status": "completed" if f_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("fundamental", models_sel.get("deep_think_llm", "gpt-5.2")),
+                "model": _model_for(models_sel, "fundamental"),
                 "content": f_rep or ("Waiting for fundamental analysis report..." if status == "running" else ""),
                 "progress": 100 if f_rep else (30 if status == "running" else 0),
             },
             "news": {
                 "status": "completed" if n_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("news", models_sel.get("quick_think_llm", "gpt-5-mini")),
+                "model": _model_for(models_sel, "news"),
                 "content": n_rep or ("Waiting for news analysis report..." if status == "running" else ""),
                 "progress": 100 if n_rep else (30 if status == "running" else 0),
             },
             "social": {
                 "status": "completed" if s_rep else (status if status in ["running", "pending"] else "idle"),
-                "model": models_sel.get("social", models_sel.get("quick_think_llm", "gpt-5-mini")),
+                "model": _model_for(models_sel, "social"),
                 "content": s_rep or ("Waiting for social sentiment analysis report..." if status == "running" else ""),
                 "progress": 100 if s_rep else (30 if status == "running" else 0),
             },
@@ -270,15 +259,34 @@ class AnalysisService:
                 "confidence": None,
                 "risk_score": None,
                 "risk_level": None,
-                "models_used": list(models_sel.values()) if models_sel else [],
+                "models_used": list(dict.fromkeys(v for v in models_sel.values() if v)) if models_sel else [],
                 "model_selection": models_sel,
             })
             return result
 
-        # Format decision and verdict when COMPLETED
-        decision_raw = (result.get("decision") or result.get("final_trade_decision") or "").upper()
-        if not decision_raw:
-            # Can't determine decision yet — treat as not completed
+        # Format decision and verdict when COMPLETED.
+        # Every value below comes from what the agents actually wrote. When an
+        # agent did not state something it stays None and the UI shows it as
+        # not reported; nothing is filled in with a stand-in number.
+        trader_plan = result.get("trader_investment_plan") or ""
+        trader_text = (
+            str(trader_plan.get("reasoning", trader_plan)) if isinstance(trader_plan, dict) else str(trader_plan)
+        )
+        final_text = str(result.get("final_trade_decision") or "")
+        risk_state = result.get("risk_debate_state") or {}
+        risk_judge = str(risk_state.get("judge_decision", "") if isinstance(risk_state, dict) else "")
+
+        # The portfolio manager's rating is the final call. The graph already
+        # extracts it into `decision`; fall back to the labelled lines.
+        rating = (
+            parsing.normalize_rating(result.get("decision"))
+            or parsing.rating_from_report(risk_judge)
+            or parsing.rating_from_report(final_text)
+            or parsing.rating_from_report(trader_text)
+        )
+        decision = parsing.action_for(rating)
+        if decision is None:
+            # No stated rating: treat as not determinable rather than guess.
             result.update({
                 "agent_outputs": agent_outputs,
                 "debate": {},
@@ -286,91 +294,33 @@ class AnalysisService:
                 "risk_manager": {},
                 "verdict": {},
                 "decision": None,
+                "rating": None,
                 "confidence": None,
                 "risk_score": None,
                 "risk_level": None,
-                "models_used": list(models_sel.values()) if models_sel else [],
+                "models_used": list(dict.fromkeys(v for v in models_sel.values() if v)) if models_sel else [],
                 "model_selection": models_sel,
             })
             return result
 
-        trader_plan = result.get("trader_investment_plan") or result.get("investment_plan") or {}
-        trader_text = str(trader_plan.get("reasoning", trader_plan)) if isinstance(trader_plan, dict) else str(trader_plan)
         trader_confidence = None
-        if isinstance(trader_plan, dict) and trader_plan.get("confidence") is not None:
-            raw_conf = trader_plan["confidence"]
-            if isinstance(raw_conf, (int, float)):
-                trader_confidence = float(raw_conf)
-            else:
-                conf_match = re.search(r"(\d{1,3})", str(raw_conf))
-                if conf_match:
-                    trader_confidence = float(conf_match.group(1))
+        if isinstance(trader_plan, dict) and isinstance(trader_plan.get("confidence"), (int, float)):
+            trader_confidence = float(trader_plan["confidence"])
         if trader_confidence is None:
-            conf_match = re.search(
-                r"confidence\s*(?:score)?\s*[:=]?\s*[^0-9]*?(\d{1,3})\s*(?:%\s*\**|percent)",
-                trader_text,
-                re.IGNORECASE,
-            )
-            if conf_match:
-                trader_confidence = float(conf_match.group(1))
-        if trader_confidence is None:
-            trader_confidence = 75
-        trader_confidence = min(max(trader_confidence, 0), 100)
+            trader_confidence = parsing.trader_confidence(trader_text)
+        confidence = int(round(trader_confidence)) if trader_confidence is not None else None
 
-        # The trader's final proposal is the most authoritative signal; fall back
-        # to the stored decision (e.g. "UNDERWEIGHT") which maps to SELL.
-        plan_text = str(result.get("trader_investment_plan") or "") + " " + str(result.get("investment_plan") or "")
-        decision = (
-            self._extract_decision(plan_text)
-            if plan_text.strip()
-            else self._extract_decision(decision_raw)
-        )
+        risk_score = parsing.risk_score(risk_judge)
+        risk_level_str = parsing.risk_level(risk_judge)
 
-        # Extract risk data from risk_debate_state if available
-        risk_state = result.get("risk_debate_state") or {}
-        risk_judge = risk_state.get("judge_decision", "") if isinstance(risk_state, dict) else ""
-        risk_score = None
-        m = re.search(r"risk\s*score\s*[:=]?\s*(\d{1,3})\s*(?:/\s*100)?", risk_judge, re.IGNORECASE)
-        if m:
-            risk_score = min(int(m.group(1)), 100)
-        if risk_score is None:
-            m = re.search(r"(\d{1,3})\s*/\s*100", risk_judge)
-            if m:
-                risk_score = min(int(m.group(1)), 100)
-        if risk_score is not None:
-            risk_level_str = "High" if risk_score >= 60 else ("Medium" if risk_score >= 40 else "Low")
-        else:
-            risk_level_map = {"low": "Low", "medium": "Medium", "high": "High", "critical": "Critical"}
-            risk_level_str = "Medium"
-            for k, v in risk_level_map.items():
-                if k in risk_judge.lower():
-                    risk_level_str = v
-                    break
-            if risk_level_str == "Medium":
-                rating_map = {
-                    "underweight": 70,
-                    "overweight": 35,
-                    "sell": 85,
-                    "buy": 20,
-                    "hold": 50,
-                    "neutral": 50,
-                }
-                for k, v in rating_map.items():
-                    if k in risk_judge.lower():
-                        risk_level_str = "High" if v >= 60 else ("Medium" if v >= 40 else "Low")
-                        risk_score = v
-                        break
-            if risk_score is None:
-                risk_score_map = {"Low": 25, "Medium": 50, "High": 75, "Critical": 90}
-                risk_score = risk_score_map.get(risk_level_str, 50)
-
-        # Extract debate data (histories are plain strings in this graph version)
         debate_state = result.get("investment_debate_state") or {}
-        bull_history = debate_state.get("bull_history") or "" if isinstance(debate_state, dict) else ""
-        bear_history = debate_state.get("bear_history") or "" if isinstance(debate_state, dict) else ""
-        judge_decision = debate_state.get("judge_decision", "") if isinstance(debate_state, dict) else ""
+        if not isinstance(debate_state, dict):
+            debate_state = {}
+        bull_history = debate_state.get("bull_history") or ""
+        bear_history = debate_state.get("bear_history") or ""
+        judge_decision = str(debate_state.get("judge_decision") or "")
 
-        def _debate_text(history: str) -> str:
+        def _debate_text(history) -> str:
             if not history:
                 return ""
             if isinstance(history, list):
@@ -381,8 +331,8 @@ class AnalysisService:
         bull_content = _debate_text(bull_history)
         bear_content = _debate_text(bear_history)
         has_debate = bool(bull_content or bear_content or judge_decision)
-        debate_winner = "bull" if decision == "BUY" else ("bear" if decision == "SELL" else "tie")
-        debate_summary = judge_decision[:500] if judge_decision else f"Debate concluded in favor of {decision} decision."
+        bull_conviction = parsing.conviction(bull_content)
+        bear_conviction = parsing.conviction(bear_content)
 
         has_risk = bool(result.get("risk_debate_state"))
         has_trader = bool(trader_plan)
@@ -394,11 +344,11 @@ class AnalysisService:
         ) if isinstance(trader_full, dict) else ""
 
         trader_output = {
-            "decision": decision,
-            "confidence": int(trader_confidence),
-            "reasoning": trader_text or "Multi-agent consensus recommendation.",
-            "riskReward": trader_plan.get("risk_reward", "1:2") if isinstance(trader_plan, dict) else "1:2",
-            "timeHorizon": result.get("investment_horizon", "Swing"),
+            "decision": parsing.action_for(parsing.rating_from_report(trader_text)) or decision,
+            "confidence": confidence,
+            "reasoning": trader_text or None,
+            "riskReward": parsing.risk_reward(trader_text),
+            "timeHorizon": parsing.time_horizon(trader_text),
             "plan": trader_full_plan,
             "judgment": trader_full_judgment,
             "report": trader_full_judgment + ("\n\n" if trader_full_judgment and trader_full_plan else "") + trader_full_plan,
@@ -407,49 +357,51 @@ class AnalysisService:
         risk_output = {
             "riskScore": risk_score,
             "riskLevel": risk_level_str,
-            "portfolioRecommendation": risk_judge[:500] if risk_judge else "Maintain standard position sizing with stop-loss protection.",
-            "positionSizeSuggestion": "5-10% of portfolio",
-            "warnings": ["Monitor volatility around upcoming earnings/macro announcements"],
+            "portfolioRecommendation": risk_judge[:500] if risk_judge else None,
+            "positionSizeSuggestion": None,
+            "warnings": [],
             "judgment": risk_judge,
         }
 
         debate_output = {
             "bull": {
                 "status": "completed",
-                "model": models_sel.get("debate_bull", "claude-sonnet-4-6"),
+                "model": models_sel.get("debate_bull"),
                 "content": bull_content,
-                "arguments": ["Strong revenue momentum", "Healthy technical support levels"],
-                "confidence": 85,
+                "arguments": parsing.key_arguments(bull_content),
+                "confidence": bull_conviction,
             },
             "bear": {
                 "status": "completed",
-                "model": models_sel.get("debate_bear", "claude-sonnet-4-6"),
+                "model": models_sel.get("debate_bear"),
                 "content": bear_content,
-                "arguments": ["Macro valuation pressure", "Short-term momentum resistance"],
-                "confidence": 40,
+                "arguments": parsing.key_arguments(bear_content),
+                "confidence": bear_conviction,
             },
-            "winner": debate_winner,
-            "summary": debate_summary,
+            "winner": parsing.debate_winner(judge_decision),
+            "summary": judge_decision[:500] if judge_decision else None,
             "judgeDecision": judge_decision,
         }
 
         stored_verdict = result.get("verdict") or {}
         stored_summary = stored_verdict.get("summary") if isinstance(stored_verdict, dict) else ""
-        verdict_summary = (
-            str(stored_summary)
-            or result.get("summary")
-            or (f"{decision} — {int(trader_confidence)}% confidence, {risk_level_str} risk")
-        )
+        summary_bits = [rating.capitalize()]
+        if confidence is not None:
+            summary_bits.append(f"{confidence}% confidence")
+        if risk_level_str:
+            summary_bits.append(f"{risk_level_str} risk")
+        verdict_summary = str(stored_summary or "") or result.get("summary") or ", ".join(summary_bits)
         verdict_judgment = "\n\n".join(
             part for part in (trader_full_judgment, risk_judge) if part
         ) or str(result.get("summary") or "")
         verdict_output = {
             "decision": decision,
-            "confidence": int(trader_confidence),
+            "rating": rating,
+            "confidence": confidence,
             "riskLevel": risk_level_str,
             "summary": verdict_summary,
-            "bullScore": 85,
-            "bearScore": 40,
+            "bullScore": bull_conviction,
+            "bearScore": bear_conviction,
             "judgment": verdict_judgment,
         }
 
@@ -460,10 +412,11 @@ class AnalysisService:
             "risk_manager": risk_output if has_risk else {},
             "verdict": verdict_output,
             "decision": decision,
-            "confidence": int(trader_confidence),
+            "rating": rating,
+            "confidence": confidence,
             "risk_score": risk_score,
             "risk_level": risk_level_str,
-            "models_used": list(models_sel.values()) if models_sel else ["gpt-5-mini", "claude-sonnet-4-6"],
+            "models_used": list(dict.fromkeys(v for v in models_sel.values() if v)) if models_sel else [],
             "model_selection": models_sel,
         })
         return result
@@ -546,9 +499,13 @@ class AnalysisService:
         """Update user profile."""
         from app.database.repositories.profile_repo import ProfileRepository
 
+        # Only user-editable fields; plan and identity columns are server-owned.
+        data = {k: v for k, v in data.items() if k in self.USER_EDITABLE_PROFILE_FIELDS}
         repo = ProfileRepository(self.supabase)
         existing = await repo.get_by_user_id(user_id)
         if existing:
+            if not data:
+                return existing
             return await repo.update(existing["id"], data)
         return None
 
@@ -658,6 +615,12 @@ class AnalysisService:
 
             final_state = result["final_state"]
             decision = result.get("decision")
+
+            # Record the model each role actually ran on before the stored
+            # views (which name each agent's model) are built.
+            await self.analysis_repo.update(
+                job_id, {"selected_models": result.get("models_used") or models}
+            )
             exec_time = result.get("execution_time_seconds", 0)
             total_time = result.get("total_time_seconds", 0)
 

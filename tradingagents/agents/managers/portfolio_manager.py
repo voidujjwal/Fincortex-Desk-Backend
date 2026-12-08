@@ -42,6 +42,7 @@ def create_portfolio_manager(llm, memory):
 1. **Rating**: State one of Buy / Overweight / Hold / Underweight / Sell.
 2. **Executive Summary**: A concise action plan covering entry strategy, position sizing, key risk levels, and time horizon.
 3. **Investment Thesis**: Detailed reasoning anchored in the analysts' debate and past reflections.
+4. **Risk Level**: On its own line, exactly 'RISK LEVEL: Low', 'RISK LEVEL: Medium' or 'RISK LEVEL: High', judged from the risk analysts' debate.
 
 ---
 
