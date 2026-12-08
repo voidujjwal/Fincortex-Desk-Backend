@@ -7,12 +7,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config.settings import Settings, get_settings
 from app.config.logging import setup_logging
 from app.middleware.logging import RequestLoggingMiddleware
+from app.health import readiness
 from app.database import get_supabase_client
 from app.queue import AsyncioJobQueue
 from app.services.analysis_service import AnalysisService
@@ -44,14 +45,17 @@ async def lifespan(app: FastAPI):
     job_queue = AsyncioJobQueue()
     app.state.job_queue = job_queue
 
-    # Initialize the analysis service
+    # One news service, shared by the routes and the analysis service.
+    app.state.news_service = NewsService(settings=settings)
     app.state.analysis_service = AnalysisService(
         settings=settings,
         queue=job_queue,
+        news_service=app.state.news_service,
     )
 
-    # Initialize the news service and start the 4-hour refresh scheduler
-    app.state.news_service = NewsService(settings=settings)
+    # Runs left pending/running by a previous process will never finish.
+    await app.state.analysis_service.recover_interrupted_runs()
+
     app.state.news_scheduler_task = asyncio.create_task(
         app.state.news_service.run_scheduler()
     )
@@ -78,13 +82,19 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # CORS
+    # CORS. The frontend authenticates with a bearer token, not cookies, so
+    # credentials are never needed cross-origin.
+    if "*" in settings.cors_origins:
+        logging.getLogger("tradingagents").warning(
+            "CORS_ORIGINS is '*': any website can call this API from a browser"
+        )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        expose_headers=["X-Request-ID"],
     )
 
     # Custom middleware
@@ -96,10 +106,20 @@ def create_app() -> FastAPI:
     app.include_router(public_router, prefix="/api")
     app.include_router(websocket_router, prefix="/ws")
 
-    # Health check
-    @app.get("/health")
-    async def health_check():
+    @app.get("/health/live")
+    async def liveness():
+        """The process is up. Use for restarts; it checks nothing else."""
         return {"status": "ok", "version": "0.1.0"}
+
+    @app.get("/health")
+    async def health_check(request: Request):
+        """Ready to serve: the database answers and runs can start.
+
+        Returns 503 when Supabase is unreachable. Model providers are not
+        called (that would cost money); the check reports which ones have
+        an API key configured.
+        """
+        return await readiness(request.app, settings)
 
     return app
 

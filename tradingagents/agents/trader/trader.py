@@ -8,7 +8,7 @@ from tradingagents.agents.utils.agent_utils import build_instrument_context
 def create_trader(llm, memory):
     def trader_node(state, name):
         company_name = state["company_of_interest"]
-        instrument_context = build_instrument_context(company_name)
+        instrument_context = build_instrument_context(company_name, state.get("user_context", ""))
         investment_plan = state["investment_plan"]
         market_research_report = state["market_report"]
         sentiment_report = state["sentiment_report"]

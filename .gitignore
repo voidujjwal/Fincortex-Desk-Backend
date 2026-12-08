@@ -228,3 +228,8 @@ tradingagents/.DS_Store
 
 # Backups written by backend/scripts/rebuild_analysis_views.py --apply
 analysis_views_backup_*.json
+
+# Generated run output (CLI reports, graph state logs)
+reports/
+results/
+eval_results/

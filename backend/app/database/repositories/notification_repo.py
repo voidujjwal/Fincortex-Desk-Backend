@@ -2,6 +2,7 @@
 
 from typing import Optional, List
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class NotificationRepository(BaseRepository):
@@ -12,12 +13,11 @@ class NotificationRepository(BaseRepository):
 
     async def get_by_user_id(self, user_id: str, limit: int = 50) -> List[dict]:
         """Fetch notifications for a user."""
-        result = (
+        result = await run_query(
             self._table.select("*")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
             .limit(limit)
-            .execute()
         )
         return result.data or []
 

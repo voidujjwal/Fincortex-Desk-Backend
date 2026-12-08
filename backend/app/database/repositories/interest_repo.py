@@ -3,6 +3,7 @@
 from typing import List, Optional
 
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class InterestRepository(BaseRepository):
@@ -13,22 +14,20 @@ class InterestRepository(BaseRepository):
 
     async def get_by_user_id(self, user_id: str) -> List[dict]:
         """Fetch all interests for a user, most recent first."""
-        result = (
+        result = await run_query(
             self._table.select("*")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
-            .execute()
         )
         return result.data or []
 
     async def get_by_user_and_ticker(self, user_id: str, ticker: str) -> Optional[dict]:
         """Fetch a single interest row for a user + ticker."""
-        result = (
+        result = await run_query(
             self._table.select("*")
             .eq("user_id", user_id)
             .eq("ticker", ticker)
             .limit(1)
-            .execute()
         )
         if result.data:
             return result.data[0]
@@ -40,16 +39,16 @@ class InterestRepository(BaseRepository):
         Uses on_conflict on the (user_id, ticker) unique constraint so adding
         a researched stock that is already watched does not create a duplicate.
         """
-        result = (
-            self._table.insert({
-                "user_id": user_id,
-                "ticker": ticker.upper(),
-                "market": market,
-                "source": source,
-            })
-            .on_conflict("user_id,ticker")
-            .update({"market": market, "source": source})
-            .execute()
+        result = await run_query(
+            self._table.upsert(
+                {
+                    "user_id": user_id,
+                    "ticker": ticker.upper(),
+                    "market": market,
+                    "source": source,
+                },
+                on_conflict="user_id,ticker",
+            )
         )
         if result.data:
             return result.data[0]
@@ -57,7 +56,7 @@ class InterestRepository(BaseRepository):
 
     async def remove_by_ticker(self, user_id: str, ticker: str) -> bool:
         """Remove a user's interest in a ticker."""
-        self._table.delete().eq("user_id", user_id).eq("ticker", ticker.upper()).execute()
+        await run_query(self._table.delete().eq("user_id", user_id).eq("ticker", ticker.upper()))
         return True
 
     async def sync(self, user_id: str, items: List[dict]) -> int:
@@ -85,13 +84,12 @@ class InterestRepository(BaseRepository):
         ]
         if not rows:
             return 0
-        result = (
+        result = await run_query(
             self._table.upsert(rows, on_conflict="user_id,ticker", ignore_duplicates=True)
-            .execute()
         )
         return len(result.data or []) if result.data else 0
 
     async def all_interests(self) -> List[dict]:
         """Fetch every interest row across all users (scheduler usage)."""
-        result = self._table.select("user_id, ticker, market").execute()
+        result = await run_query(self._table.select("user_id, ticker, market"))
         return result.data or []

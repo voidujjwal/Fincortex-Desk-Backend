@@ -11,20 +11,28 @@ import logging
 import re
 import time
 from datetime import datetime
-from typing import Optional
+from typing import AsyncIterator, Optional
 
+import httpx
 from fastapi import HTTPException
 
 from app.config.settings import Settings, get_settings
 from app.database import get_supabase_client
+from app.database.query import run_query
 from app.database.repositories.analysis_repo import AnalysisRepository
 from app.database.repositories.analysis_event_repo import AnalysisEventRepository
 from app.database.repositories.agent_report_repo import AgentReportRepository
-from app.database.repositories.usage_repo import UsageRepository
+from app.database.repositories.usage_repo import UsageRepository, utc_today
 from app.queue import AsyncioJobQueue, Job
 from app.services.trading_agents_service import TradingAgentsService
 from app.services.news_service import NewsService
 from app.services import report_parsing as parsing
+from app.services.run_tracking import (
+    AGENT_LABEL,
+    REPORT_FIELD,
+    agent_for_node,
+    describe_failure,
+)
 from app.utils.helpers import generate_job_id, utc_now
 from app.websocket import ws_manager
 
@@ -34,6 +42,148 @@ logger = logging.getLogger("tradingagents.services")
 def _model_for(models_sel: dict, key: str) -> Optional[str]:
     """The model recorded for an agent, or the run's quick model, or None."""
     return models_sel.get(key) or models_sel.get("quick_think_llm") or None
+
+# Models a run may use. Requests naming anything else are rejected.
+MODEL_CATALOG: tuple[dict, ...] = (
+    # OpenAI
+    {"id": "gpt-5-mini", "label": "GPT-5 Mini - Balanced speed, cost, and capability", "provider": "OpenAI"},
+    {"id": "gpt-5-nano", "label": "GPT-5 Nano - High-throughput, simple tasks", "provider": "OpenAI"},
+    {"id": "gpt-5.4", "label": "GPT-5.4 - Latest frontier, 1M context", "provider": "OpenAI"},
+    {"id": "gpt-4.1", "label": "GPT-4.1 - Smartest non-reasoning model", "provider": "OpenAI"},
+    # Anthropic
+    {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 - Best speed and intelligence balance", "provider": "Anthropic"},
+    {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5 - Fast, near-instant responses", "provider": "Anthropic"},
+    {"id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5 - Agents and coding", "provider": "Anthropic"},
+    # Google
+    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash - Next-gen fast", "provider": "Google"},
+    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash - Balanced, stable", "provider": "Google"},
+    {"id": "gemini-3.1-flash-lite-preview", "label": "Gemini 3.1 Flash Lite - Most cost-efficient", "provider": "Google"},
+    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite - Fast, low-cost", "provider": "Google"},
+    # xAI
+    {"id": "grok-4-1-fast-non-reasoning", "label": "Grok 4.1 Fast (Non-Reasoning) - Speed optimized, 2M ctx", "provider": "xAI"},
+    {"id": "grok-4-fast-non-reasoning", "label": "Grok 4 Fast (Non-Reasoning) - Speed optimized", "provider": "xAI"},
+    {"id": "grok-4-1-fast-reasoning", "label": "Grok 4.1 Fast (Reasoning) - High-performance, 2M ctx", "provider": "xAI"},
+    # NVIDIA
+    {"id": "nvidia/nemotron-3-ultra-550b-a55b", "label": "NVIDIA Nemotron 3 Ultra (free)", "provider": "NVIDIA"},
+    # OpenRouter
+    {"id": "z-ai/glm-4.5-air", "label": "Z.AI GLM 4.5 Air (free)", "provider": "OpenRouter"},
+    # Ollama
+    {"id": "qwen3:latest", "label": "Qwen3:latest (8B, local)", "provider": "Ollama"},
+    {"id": "gpt-oss:latest", "label": "GPT-OSS:latest (20B, local)", "provider": "Ollama"},
+    {"id": "glm-4.7-flash:latest", "label": "GLM-4.7-Flash:latest (30B, local)", "provider": "Ollama"},
+)
+MODEL_IDS = frozenset(m["id"] for m in MODEL_CATALOG)
+
+
+EVENT_MESSAGE_LIMIT = 8000
+EVENT_INSERT_ATTEMPTS = 3
+STREAM_POLL_SECONDS = 1.5
+NOTES_LIMIT = 1000
+
+
+def user_context_text(investment_horizon: Optional[str], notes: Optional[str]) -> str:
+    """What the agents are told about the person's situation."""
+    parts = []
+    if investment_horizon:
+        parts.append(f"Investment horizon: {investment_horizon}.")
+    if notes and notes.strip():
+        parts.append("Notes: " + notes.strip()[:NOTES_LIMIT])
+    return "\n".join(parts)
+
+
+def _usage_columns(usage: Optional[dict], timings: Optional[dict]) -> dict:
+    """Token, cost and timing columns for an analyses row."""
+    usage = usage or {}
+    cols: dict = {}
+    if usage:
+        cols.update({
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+            "cost_usd": usage.get("cost_usd"),
+            "token_usage": usage.get("per_agent") or {},
+        })
+    if timings:
+        cols["agent_timings"] = timings
+    return cols
+
+
+def sse_payload(event: dict) -> dict:
+    """A stored progress event in the shape the stream clients read."""
+    status = event.get("status")
+    agent = event.get("agent") or "system"
+    message = event.get("message") or ""
+    if status == "failed":
+        return {"agent": agent, "type": "error", "error": message}
+    if status == "completed":
+        return {"agent": agent, "type": "complete", "content": message, "progress": 100}
+    return {
+        "agent": agent,
+        "type": "progress",
+        "status": status,
+        "content": message,
+        "progress": round(float(event.get("progress") or 0) * 100),
+    }
+
+
+class StepReporter:
+    """Turns graph steps into progress events, as they happen.
+
+    Called on the analysis worker thread; events are written on the event
+    loop. Timestamps are taken here so stored order matches step order.
+    """
+
+    def __init__(self, service: "AnalysisService", job_id: str, loop: asyncio.AbstractEventLoop):
+        self.service = service
+        self.job_id = job_id
+        self.loop = loop
+        self.current_agent: Optional[str] = None
+        self.started: set[str] = set()
+
+    def _emit(self, agent: str, status: str, content: str, progress: float) -> None:
+        asyncio.run_coroutine_threadsafe(
+            self.service._emit_event(
+                self.job_id, agent, status, content, progress, utc_now().isoformat()
+            ),
+            self.loop,
+        )
+
+    def __call__(self, node: str, update: dict) -> None:
+        agent = agent_for_node(node)
+        if agent is None:
+            return
+        self.current_agent = agent
+        if agent not in self.started:
+            self.started.add(agent)
+            self._emit(agent, "running", f"{AGENT_LABEL.get(agent, agent)} is working", 0.3)
+
+        text = _step_output(agent, update)
+        if text:
+            self._emit(agent, "completed", text, 1.0)
+
+
+def _step_output(agent: str, update: dict) -> str:
+    """The finished text an agent produced in this step, if any."""
+    field = REPORT_FIELD.get(agent)
+    if field:
+        return str(update.get(field) or "")
+    debate = update.get("investment_debate_state") or {}
+    risk = update.get("risk_debate_state") or {}
+    if agent in ("debate_bull", "debate_bear"):
+        return str(debate.get("current_response") or "")
+    if agent == "research_manager":
+        return str(update.get("investment_plan") or "")
+    if agent == "trader":
+        return str(update.get("trader_investment_plan") or "")
+    if agent == "risk_aggressive":
+        return str(risk.get("current_aggressive_response") or "")
+    if agent == "risk_neutral":
+        return str(risk.get("current_neutral_response") or "")
+    if agent == "risk_conservative":
+        return str(risk.get("current_conservative_response") or "")
+    if agent == "risk_manager":
+        return str(update.get("final_trade_decision") or "")
+    return ""
+
 
 AGENT_NAMES = {
     "market_report": "technical",
@@ -52,6 +202,7 @@ class AnalysisService:
         self,
         settings: Optional[Settings] = None,
         queue: Optional[AsyncioJobQueue] = None,
+        news_service: Optional[NewsService] = None,
     ):
         self.settings = settings or get_settings()
         self.supabase = get_supabase_client(self.settings)
@@ -60,8 +211,13 @@ class AnalysisService:
         self.agent_report_repo = AgentReportRepository(self.supabase)
         self.usage_repo = UsageRepository(self.supabase)
         self.trading_service = TradingAgentsService()
-        self.news_service = NewsService(settings)
+        self.news_service = news_service or NewsService(self.settings)
         self.queue = queue or AsyncioJobQueue()
+        # Admission: runs per user in this process, and how many graphs may
+        # run at once (each one holds a worker thread and model quota).
+        self._admit_lock = asyncio.Lock()
+        self._active_by_user: dict[str, int] = {}
+        self._run_slots = asyncio.Semaphore(max(1, self.settings.max_concurrent_runs))
 
     async def start_analysis(
         self,
@@ -70,21 +226,25 @@ class AnalysisService:
         models: dict[str, str],
         email: str = "",
         selected_analysts: Optional[list[str]] = None,
+        research_depth: str = "shallow",
         max_debate_rounds: int = 1,
         max_risk_discuss_rounds: int = 1,
         analysis_date: Optional[str] = None,
+        market: str = "US",
+        investment_horizon: Optional[str] = None,
+        notes: Optional[str] = None,
     ) -> dict:
         """Start a new analysis job.
 
-        Checks daily limits for free users, creates the DB record,
-        enqueues the background job, and returns immediately with a job_id.
+        Admits the run (one active run per user), counts it against today's
+        limit in a single atomic step, creates the row and queues the job.
+        Returns immediately with the job id.
         """
-        logger.info(
-            "Starting analysis request user=%s ticker=%s models=%s",
-            user_id,
-            ticker,
-            models,
-        )
+        logger.info("Starting analysis request user=%s ticker=%s models=%s", user_id, ticker, models)
+
+        unknown = sorted({str(m) for m in models.values() if m and str(m) not in MODEL_IDS})
+        if unknown:
+            raise HTTPException(status_code=400, detail="Unknown model: " + ", ".join(unknown))
 
         missing = self.trading_service.missing_api_keys(models)
         if missing:
@@ -96,90 +256,137 @@ class AnalysisService:
             )
 
         plan = await self._get_user_plan(user_id)
-        logger.info("Plan check for user %s: %s", user_id, plan)
-
+        if plan.lower() == "free" and (
+            research_depth != "shallow" or max(max_debate_rounds, max_risk_discuss_rounds) > 1
+        ):
+            raise HTTPException(status_code=403, detail="Medium and deep research are part of the Pro plan.")
         await self._ensure_profile_exists(user_id, email)
 
-        if plan.lower() == "free":
-            used = 0
-            try:
-                used = await self.usage_repo.get_today_usage(user_id)
-            except Exception as exc:
-                logger.warning(
-                    "Usage check failed for user %s (schema mismatch?): %s",
-                    user_id,
-                    exc,
+        async with self._admit_lock:
+            active = self._active_by_user.get(user_id, 0)
+            if active >= self.settings.max_active_runs_per_user:
+                raise HTTPException(
+                    status_code=409,
+                    detail="You already have an analysis running. Wait for it to finish before starting another.",
                 )
-            logger.info(
-                "Usage check for user %s: %d/%d",
-                user_id,
-                used,
-                self.settings.free_daily_limit,
-            )
-            if used >= self.settings.free_daily_limit:
+            self._active_by_user[user_id] = active + 1
+
+        job_id = generate_job_id()
+        usage_day = utc_today()
+        try:
+            limit = self.settings.free_daily_limit if plan.lower() == "free" else None
+            try:
+                count = await self.usage_repo.claim_run(user_id, limit)
+            except Exception:
+                logger.exception("Usage claim failed for user %s", user_id)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Your daily usage could not be checked right now. Try again in a moment.",
+                )
+            if count is None:
                 raise HTTPException(
                     status_code=429,
                     detail=f"Daily limit of {self.settings.free_daily_limit} analyses reached for Free plan",
                 )
 
-        job_id = generate_job_id()
-        market = ticker.split(".")[-1].upper() if "." in ticker else "US"
-        now = utc_now().isoformat()
-        if analysis_date:
+            now = utc_now().isoformat()
+            if not analysis_date:
+                analysis_date = utc_now().strftime("%Y-%m-%d")
             try:
-                analysis_date = datetime.fromisoformat(analysis_date).strftime("%Y-%m-%d")
-            except (TypeError, ValueError):
-                analysis_date = None
-        if not analysis_date:
-            analysis_date = utc_now().strftime("%Y-%m-%d")
-        analysis_data = {
-            "id": job_id,
-            "user_id": user_id,
-            "ticker": ticker,
-            "company_name": ticker,
-            "market": market,
-            "analysis_date": analysis_date,
-            "status": "pending",
-            "selected_models": models,
-            "created_at": now,
-            "updated_at": now,
-        }
-        await self.analysis_repo.insert(analysis_data)
-        logger.info("DB insert into analyses succeeded: %s", job_id)
+                await self.analysis_repo.insert({
+                    "id": job_id,
+                    "user_id": user_id,
+                    "ticker": ticker,
+                    "company_name": ticker,
+                    "market": market,
+                    "investment_horizon": investment_horizon,
+                    "notes": notes,
+                    "analysis_date": analysis_date,
+                    "status": "pending",
+                    "selected_models": models,
+                    "usage_date": usage_day,
+                    "created_at": now,
+                    "updated_at": now,
+                })
+            except Exception:
+                logger.exception("Could not create analysis row for user %s", user_id)
+                await self._refund(user_id, usage_day)
+                raise HTTPException(status_code=503, detail="The analysis could not be started. Try again in a moment.")
+        except BaseException:
+            await self._release(user_id)
+            raise
 
         # Register the researched stock as a news interest (best-effort)
-        await self.news_service.add_interest(
-            user_id, ticker, market, source="research"
-        )
-
-        if plan.lower() == "free":
-            try:
-                await self.usage_repo.record_usage(user_id, job_id)
-                logger.info("Usage recorded for user %s job %s", user_id, job_id)
-            except Exception as exc:
-                logger.warning(
-                    "Usage record failed for user %s (schema mismatch?): %s",
-                    user_id,
-                    exc,
-                )
+        await self.news_service.add_interest(user_id, ticker, market, source="research")
 
         job = Job(
             job_id=job_id,
             task=lambda: self._execute_analysis(
                 job_id=job_id,
                 user_id=user_id,
+                usage_day=usage_day,
                 ticker=ticker,
                 models=models,
                 selected_analysts=selected_analysts,
                 max_debate_rounds=max_debate_rounds,
                 max_risk_discuss_rounds=max_risk_discuss_rounds,
                 analysis_date=analysis_date,
+                user_context=user_context_text(investment_horizon, notes),
             ),
         )
         await self.queue.enqueue(job)
         logger.info("Job %s enqueued for background execution", job_id)
 
         return {"job_id": job_id, "status": "pending"}
+
+    async def _release(self, user_id: str) -> None:
+        async with self._admit_lock:
+            left = self._active_by_user.get(user_id, 0) - 1
+            if left > 0:
+                self._active_by_user[user_id] = left
+            else:
+                self._active_by_user.pop(user_id, None)
+
+    async def _refund(self, user_id: str, usage_day: Optional[str]) -> bool:
+        """Give back a counted run. Returns True when the refund went through."""
+        if not usage_day:
+            return False
+        try:
+            await self.usage_repo.refund_run(user_id, usage_day)
+            return True
+        except Exception:
+            logger.exception("Usage refund failed for user %s on %s", user_id, usage_day)
+            return False
+
+    async def recover_interrupted_runs(self) -> int:
+        """Fail runs left pending or running by a previous server process.
+
+        The job queue lives in memory, so after a restart nothing will ever
+        finish them. Their counted run is given back.
+        """
+        try:
+            result = await run_query(
+                self.analysis_repo._table.select("id,user_id,usage_date,usage_refunded")
+                .in_("status", ["pending", "running"])
+            )
+        except Exception:
+            logger.exception("Could not look up interrupted runs")
+            return 0
+        rows = result.data or []
+        for row in rows:
+            refunded = bool(row.get("usage_refunded"))
+            if not refunded and row.get("usage_date"):
+                refunded = await self._refund(str(row["user_id"]), str(row["usage_date"]))
+            await self._safe_update(row["id"], {
+                "status": "failed",
+                "error_code": "interrupted",
+                "error_message": "The server restarted while this run was in progress.",
+                "usage_refunded": refunded,
+                "completed_at": utc_now().isoformat(),
+            })
+        if rows:
+            logger.warning("Marked %d interrupted run(s) as failed", len(rows))
+        return len(rows)
 
     async def is_owner(self, job_id: str, user_id: str) -> bool:
         """True when the analysis exists and belongs to this user."""
@@ -445,39 +652,7 @@ class AnalysisService:
 
     async def get_models(self) -> dict:
         """Return available models formatted for frontend."""
-        formatted_models = [
-            # OpenAI
-            {"id": "gpt-5-mini", "label": "GPT-5 Mini - Balanced speed, cost, and capability", "provider": "OpenAI"},
-            {"id": "gpt-5-nano", "label": "GPT-5 Nano - High-throughput, simple tasks", "provider": "OpenAI"},
-            {"id": "gpt-5.4", "label": "GPT-5.4 - Latest frontier, 1M context", "provider": "OpenAI"},
-            {"id": "gpt-4.1", "label": "GPT-4.1 - Smartest non-reasoning model", "provider": "OpenAI"},
-            # Anthropic
-            {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 - Best speed and intelligence balance", "provider": "Anthropic"},
-            {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5 - Fast, near-instant responses", "provider": "Anthropic"},
-            {"id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5 - Agents and coding", "provider": "Anthropic"},
-            # Google
-            {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash - Next-gen fast", "provider": "Google"},
-            {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash - Balanced, stable", "provider": "Google"},
-            {"id": "gemini-3.1-flash-lite-preview", "label": "Gemini 3.1 Flash Lite - Most cost-efficient", "provider": "Google"},
-            {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite - Fast, low-cost", "provider": "Google"},
-            # xAI
-            {"id": "grok-4-1-fast-non-reasoning", "label": "Grok 4.1 Fast (Non-Reasoning) - Speed optimized, 2M ctx", "provider": "xAI"},
-            {"id": "grok-4-fast-non-reasoning", "label": "Grok 4 Fast (Non-Reasoning) - Speed optimized", "provider": "xAI"},
-            {"id": "grok-4-1-fast-reasoning", "label": "Grok 4.1 Fast (Reasoning) - High-performance, 2M ctx", "provider": "xAI"},
-            # NVIDIA
-            {"id": "nvidia/nemotron-3-super-120b-a12b", "label": "NVIDIA Nemotron 3 Super 120B (free)", "provider": "NVIDIA"},
-            {"id": "nvidia/nemotron-3-nano-30b-a3b", "label": "NVIDIA Nemotron 3 Nano 30B (free)", "provider": "NVIDIA"},
-            {"id": "nvidia/nemotron-3-ultra-550b-a55b", "label": "NVIDIA Nemotron 3 Ultra (free)", "provider": "NVIDIA"},
-            {"id": "nvidia/llama-3.1-nemotron-70b-instruct", "label": "NVIDIA Llama 3.1 Nemotron 70B (free)", "provider": "NVIDIA"},
-            {"id": "meta/llama-3.3-70b-instruct", "label": "Meta Llama 3.3 70B (NVIDIA, free)", "provider": "NVIDIA"},
-            # OpenRouter
-            {"id": "z-ai/glm-4.5-air", "label": "Z.AI GLM 4.5 Air (free)", "provider": "OpenRouter"},
-            {"id": "poolside/laguna-s-2.1:free", "label": "Laguna S 2.1 (free)", "provider": "OpenRouter"},
-            # Ollama
-            {"id": "qwen3:latest", "label": "Qwen3:latest (8B, local)", "provider": "Ollama"},
-            {"id": "gpt-oss:latest", "label": "GPT-OSS:latest (20B, local)", "provider": "Ollama"},
-            {"id": "glm-4.7-flash:latest", "label": "GLM-4.7-Flash:latest (30B, local)", "provider": "Ollama"},
-        ]
+        formatted_models = list(MODEL_CATALOG)
         agent_keys = [
             "quick_think", "deep_think",
             "fundamental", "technical", "news", "social", "sentiment",
@@ -527,7 +702,10 @@ class AnalysisService:
         """Get today's usage for a user."""
         used = await self.usage_repo.get_today_usage(user_id)
         plan = await self._get_user_plan(user_id)
-        limit = self.settings.free_daily_limit if plan.lower() == "free" else 999
+        if plan.lower() != "free":
+            # Pro has no daily limit; runs are still counted.
+            return {"used_today": used, "remaining": None, "daily_limit": None}
+        limit = self.settings.free_daily_limit
         return {
             "used_today": used,
             "remaining": max(0, limit - used),
@@ -554,19 +732,6 @@ class AnalysisService:
         except Exception as exc:
             logger.warning("Failed to ensure profile for %s: %s", user_id, exc)
 
-    async def _safe_insert(self, table: str, data: dict) -> Optional[dict]:
-        """Insert a record, catching schema/DB errors gracefully."""
-        try:
-            result = self.analysis_repo._table.insert(data).execute()
-            if result.data:
-                logger.info("DB insert into %s succeeded: %s", table, result.data[0].get("id"))
-                return result.data[0]
-            logger.warning("DB insert into %s returned no data (no error)", table)
-            return None
-        except Exception as exc:
-            logger.error("DB insert into %s failed: %s", table, exc)
-            return None
-
     async def _safe_update(self, job_id: str, data: dict) -> None:
         """Update a record, catching schema/DB errors gracefully."""
         try:
@@ -578,40 +743,37 @@ class AnalysisService:
         self,
         job_id: str,
         user_id: str,
+        usage_day: str,
         ticker: str,
         models: dict[str, str],
         selected_analysts: Optional[list[str]],
         max_debate_rounds: int,
         max_risk_discuss_rounds: int,
         analysis_date: Optional[str] = None,
+        user_context: str = "",
     ) -> None:
         """Execute the analysis in the background."""
         t_start = time.monotonic()
-        logger.info("[%s] Background execution started for %s", job_id, ticker)
-
+        reporter = StepReporter(self, job_id, asyncio.get_running_loop())
         try:
-            await self.analysis_repo.update(job_id, {"status": "running"})
-            logger.info("[%s] Status updated to running", job_id)
+            if self._run_slots.locked():
+                await self._emit_event(job_id, "system", "queued", "Waiting for a free slot on the server", 0.0)
+            async with self._run_slots:
+                await self.analysis_repo.update(job_id, {"status": "running"})
+                await self._emit_event(job_id, "system", "running", f"Starting analysis for {ticker}", 0.0)
 
-            await self._emit_event(
-                job_id,
-                "bull",
-                "running",
-                f"Starting analysis for {ticker}",
-                0.0,
-            )
-            logger.info("[%s] System event emitted", job_id)
-
-            result = await self.trading_service.run_analysis(
-                job_id=job_id,
-                ticker=ticker,
-                models=models,
-                selected_analysts=selected_analysts,
-                max_debate_rounds=max_debate_rounds,
-                max_risk_discuss_rounds=max_risk_discuss_rounds,
-                analysis_date=analysis_date,
-                progress_callback=self._make_progress_callback(job_id),
-            )
+                result = await self.trading_service.run_analysis(
+                    job_id=job_id,
+                    ticker=ticker,
+                    models=models,
+                    selected_analysts=selected_analysts,
+                    max_debate_rounds=max_debate_rounds,
+                    max_risk_discuss_rounds=max_risk_discuss_rounds,
+                    analysis_date=analysis_date,
+                    user_context=user_context,
+                    on_step=reporter,
+                    timeout=self.settings.analysis_timeout_seconds,
+                )
 
             final_state = result["final_state"]
             decision = result.get("decision")
@@ -621,82 +783,56 @@ class AnalysisService:
             await self.analysis_repo.update(
                 job_id, {"selected_models": result.get("models_used") or models}
             )
-            exec_time = result.get("execution_time_seconds", 0)
-            total_time = result.get("total_time_seconds", 0)
-
-            logger.info(
-                "[%s] TradingAgents completed in %.2fs, persisting results",
-                job_id,
-                total_time,
-            )
 
             await self._persist_agent_reports(job_id, final_state)
-            logger.info("[%s] Agent reports persisted", job_id)
-
             await self._persist_report_columns(job_id, final_state)
-            logger.info("[%s] Report columns persisted", job_id)
 
-            await self._persist_events(job_id, final_state)
-            logger.info("[%s] Events persisted", job_id)
-
-            await self._persist_debate(job_id, final_state)
-            await self._persist_risk_assessment(job_id, final_state)
-            await self._persist_trader_decision(job_id, final_state)
-
+            usage = result.get("token_usage") or {}
             await self.analysis_repo.update(job_id, {
                 "status": "completed",
                 "decision": decision,
                 "summary": str(final_state.get("final_trade_decision") or decision or "")[:1000],
-                "execution_time": round(exec_time, 2),
+                "execution_time": round(result.get("execution_time_seconds", 0), 2),
+                **_usage_columns(usage, result.get("agent_timings")),
                 "completed_at": utc_now().isoformat(),
             })
+            await self._emit_event(job_id, "system", "completed", "Analysis complete", 1.0)
             logger.info("[%s] Analysis marked as completed", job_id)
 
-        except asyncio.TimeoutError as exc:
-            logger.error("[%s] TIMEOUT: %s", job_id, exc)
-            await self.analysis_repo.update(job_id, {
-                "status": "failed",
-                "completed_at": utc_now().isoformat(),
-            })
-            await self._emit_event(
-                job_id, "bull", "failed", str(exc), 0.0
-            )
-
+        except asyncio.CancelledError:
+            await self._fail(job_id, user_id, usage_day, "interrupted",
+                             "The server stopped while this run was in progress.", reporter)
+            raise
         except Exception as exc:
-            logger.error("[%s] FAILED: %s", job_id, exc, exc_info=True)
-            await self.analysis_repo.update(job_id, {
-                "status": "failed",
-                "completed_at": utc_now().isoformat(),
-            })
-            await self._emit_event(
-                job_id, "bull", "failed", str(exc), 0.0
-            )
+            code, message = describe_failure(exc, self.settings.analysis_timeout_seconds)
+            logger.error("[%s] FAILED (%s): %s", job_id, code, exc, exc_info=True)
+            await self._fail(job_id, user_id, usage_day, code, message, reporter)
         finally:
-            total_elapsed = time.monotonic() - t_start
-            logger.info(
-                "[%s] Background execution finished in %.2fs total",
-                job_id,
-                total_elapsed,
-            )
+            await self._release(user_id)
+            logger.info("[%s] Background execution finished in %.2fs total", job_id, time.monotonic() - t_start)
 
-    def _make_progress_callback(self, job_id: str):
-        """Create a progress callback that pushes updates to WebSocket clients.
-
-        Called from sync context (asyncio.to_thread), so we dispatch
-        the async WebSocket send via run_coroutine_threadsafe.
-        """
-        loop = asyncio.get_event_loop()
-
-        def callback(progress: float, agent_name: str):
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    ws_manager.send_progress(job_id, agent_name, progress),
-                    loop,
-                )
-            except Exception:
-                logger.debug("[%s] WebSocket progress update failed", job_id)
-
-        return callback
+    async def _fail(
+        self,
+        job_id: str,
+        user_id: str,
+        usage_day: str,
+        code: str,
+        message: str,
+        reporter: "StepReporter",
+    ) -> None:
+        """Mark a run failed with a safe reason and give the run back."""
+        usage, timings = self.trading_service.take_usage(job_id)
+        refunded = await self._refund(user_id, usage_day)
+        await self._safe_update(job_id, {
+            "status": "failed",
+            "error_code": code,
+            "error_message": message,
+            "failed_stage": (usage or {}).get("last_agent") or reporter.current_agent,
+            "usage_refunded": refunded,
+            **_usage_columns(usage, timings),
+            "completed_at": utc_now().isoformat(),
+        })
+        await self._emit_event(job_id, "system", "failed", message, 0.0)
 
     async def _emit_event(
         self,
@@ -705,19 +841,70 @@ class AnalysisService:
         status: str,
         content: str = "",
         progress: float = 0.0,
+        timestamp: Optional[str] = None,
     ) -> None:
-        """Insert a streaming event into the database."""
+        """Record a progress event and push it to any open WebSocket."""
+        row = {
+            "analysis_id": job_id,
+            "agent": agent,
+            "status": status,
+            "message": content[:EVENT_MESSAGE_LIMIT],
+            "progress": progress,
+            "timestamp": timestamp or utc_now().isoformat(),
+        }
+        for attempt in range(EVENT_INSERT_ATTEMPTS):
+            try:
+                await self.event_repo.insert(row)
+                break
+            except (OSError, httpx.TransportError) as exc:
+                # Transient socket errors (EAGAIN, resets) when several
+                # threads share the client: try again shortly.
+                if attempt + 1 == EVENT_INSERT_ATTEMPTS:
+                    logger.error("[%s] Failed to insert event: %s", job_id, exc)
+                else:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+            except Exception as exc:
+                logger.error("[%s] Failed to insert event: %s", job_id, exc)
+                break
         try:
-            await self.event_repo.insert({
-                "analysis_id": job_id,
-                "agent": agent,
-                "status": status,
-                "message": content,
-                "progress": progress,
-                "timestamp": utc_now().isoformat(),
-            })
-        except Exception as exc:
-            logger.error("[%s] Failed to insert event: %s", job_id, exc)
+            await ws_manager.send_to_job(job_id, sse_payload(row))
+        except Exception:
+            logger.debug("[%s] WebSocket push failed", job_id)
+
+    async def stream_updates(self, job_id: str, is_disconnected) -> AsyncIterator[dict]:
+        """Progress events for one run, then its final result.
+
+        Polls the stored events so a client that connects late, or
+        reconnects, still sees everything. Ends when the run finishes, the
+        client goes away, or the run's time limit has long passed.
+        """
+        yield {"agent": "system", "type": "start"}
+        seen: set = set()
+        deadline = time.monotonic() + self.settings.analysis_timeout_seconds + 300
+        last_beat = time.monotonic()
+        while time.monotonic() < deadline:
+            if await is_disconnected():
+                return
+            for ev in await self.get_events(job_id):
+                key = ev.get("id") or (ev.get("timestamp"), ev.get("agent"), ev.get("status"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield sse_payload(ev)
+
+            analysis = await self.get_analysis(job_id)
+            if analysis and analysis.get("status") in ("completed", "failed"):
+                if analysis.get("status") == "failed" and not any(
+                    isinstance(k, str) and False for k in seen
+                ):
+                    pass
+                yield {"agent": "system", "type": "complete", "data": analysis}
+                return
+
+            if time.monotonic() - last_beat >= 15:
+                last_beat = time.monotonic()
+                yield {"agent": "system", "type": "heartbeat"}
+            await asyncio.sleep(STREAM_POLL_SECONDS)
 
     async def _persist_agent_reports(self, job_id: str, final_state: dict) -> None:
         """Persist agent reports and structured debate/risk/trader results.
@@ -942,82 +1129,3 @@ class AnalysisService:
         if debate_state:
             result["investment_debate_state"] = debate_state
         return result
-
-    async def _persist_events(self, job_id: str, final_state: dict) -> None:
-        """Persist streaming events including per-agent progress."""
-        events = []
-        timestamp = utc_now().isoformat()
-        total_agents = len(AGENT_NAMES)
-        completed_count = 0
-
-        for field, agent_name in AGENT_NAMES.items():
-            content = final_state.get(field, "")
-            if content:
-                completed_count += 1
-                progress = completed_count / total_agents if total_agents > 0 else 1.0
-                events.append({
-                    "analysis_id": job_id,
-                    "agent": agent_name,
-                    "status": "completed",
-                    "message": str(content)[:1000],
-                    "progress": progress,
-                    "timestamp": timestamp,
-                })
-
-        if events:
-            try:
-                await self.event_repo.insert_batch(events)
-            except Exception as exc:
-                logger.error("[%s] Failed to persist events: %s", job_id, exc)
-
-    async def _persist_debate(self, job_id: str, final_state: dict) -> None:
-        """Persist investment debate results."""
-        debate_state = final_state.get("investment_debate_state")
-        if debate_state:
-            try:
-                await self.event_repo.insert({
-                    "analysis_id": job_id,
-                    "agent": "bull",
-                    "status": "completed",
-                    "message": f"Bull history: {len(debate_state.get('bull_history', []))} rounds | Bear history: {len(debate_state.get('bear_history', []))} rounds | Judge: {debate_state.get('judge_decision', '')}",
-                    "progress": 1.0,
-                    "timestamp": utc_now().isoformat(),
-                })
-            except Exception as exc:
-                logger.error("[%s] Failed to persist debate: %s", job_id, exc)
-
-    async def _persist_risk_assessment(
-        self, job_id: str, final_state: dict
-    ) -> None:
-        """Persist risk assessment results."""
-        risk_state = final_state.get("risk_debate_state")
-        if risk_state:
-            try:
-                await self.event_repo.insert({
-                    "analysis_id": job_id,
-                    "agent": "risk",
-                    "status": "completed",
-                    "message": f"Risk assessment - Aggressive: {len(risk_state.get('aggressive_history', []))} rounds | Conservative: {len(risk_state.get('conservative_history', []))} rounds | Neutral: {len(risk_state.get('neutral_history', []))} rounds | Final: {risk_state.get('judge_decision', '')}",
-                    "progress": 1.0,
-                    "timestamp": utc_now().isoformat(),
-                })
-            except Exception as exc:
-                logger.error("[%s] Failed to persist risk assessment: %s", job_id, exc)
-
-    async def _persist_trader_decision(
-        self, job_id: str, final_state: dict
-    ) -> None:
-        """Persist trader decision."""
-        trader_plan = final_state.get("trader_investment_plan")
-        if trader_plan:
-            try:
-                await self.event_repo.insert({
-                    "analysis_id": job_id,
-                    "agent": "trader",
-                    "status": "completed",
-                    "message": f"Trader plan: {str(trader_plan)[:500]}",
-                    "progress": 1.0,
-                    "timestamp": utc_now().isoformat(),
-                })
-            except Exception as exc:
-                logger.error("[%s] Failed to persist trader decision: %s", job_id, exc)

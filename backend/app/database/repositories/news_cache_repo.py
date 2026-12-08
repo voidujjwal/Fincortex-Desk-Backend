@@ -3,6 +3,7 @@
 from typing import Optional
 
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class NewsCacheRepository(BaseRepository):
@@ -13,7 +14,7 @@ class NewsCacheRepository(BaseRepository):
 
     async def get_by_ticker(self, ticker: str) -> Optional[dict]:
         """Fetch the cached news row for a ticker."""
-        result = self._table.select("*").eq("ticker", ticker).limit(1).execute()
+        result = await run_query(self._table.select("*").eq("ticker", ticker).limit(1))
         if result.data:
             return result.data[0]
         return None
@@ -26,9 +27,8 @@ class NewsCacheRepository(BaseRepository):
         }
         if fetched_at:
             data["fetched_at"] = fetched_at
-        result = (
+        result = await run_query(
             self._table.upsert(data, on_conflict="ticker")
-            .execute()
         )
         if result.data:
             return result.data[0]
