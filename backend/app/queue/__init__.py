@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional, Dict
@@ -23,7 +23,7 @@ class Job:
     status: JobStatus = JobStatus.QUEUED
     result: Optional[Any] = None
     error: Optional[str] = None
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
 
@@ -49,7 +49,7 @@ class AsyncioJobQueue:
     async def _run_job(self, job: Job) -> None:
         """Execute a job and update its status."""
         job.status = JobStatus.RUNNING
-        job.started_at = datetime.utcnow()
+        job.started_at = datetime.now(timezone.utc)
         try:
             result = await job.task()
             job.result = result
@@ -62,7 +62,7 @@ class AsyncioJobQueue:
             job.status = JobStatus.FAILED
             logger.error("Job %s failed: %s", job.job_id, exc)
         finally:
-            job.completed_at = datetime.utcnow()
+            job.completed_at = datetime.now(timezone.utc)
 
     async def get_job(self, job_id: str) -> Optional[Job]:
         """Retrieve a job by ID."""

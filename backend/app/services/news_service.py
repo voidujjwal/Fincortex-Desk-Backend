@@ -11,6 +11,7 @@ Responsibilities:
 """
 
 import asyncio
+import time
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -100,6 +101,19 @@ class NewsService:
         self.supabase = get_supabase_client(self.settings)
         self.interest_repo = InterestRepository(self.supabase)
         self.cache_repo = NewsCacheRepository(self.supabase)
+        # Caps how many Yahoo fetches run at once, across all callers.
+        self._fetch_slots = asyncio.Semaphore(max(1, self.settings.news_fetch_concurrency))
+        # When each user last forced a refresh (monotonic seconds).
+        self._manual_refresh_at: dict[str, float] = {}
+
+    def allow_manual_refresh(self, user_id: str) -> bool:
+        """True if this user may force a fresh fetch now, and records it."""
+        now = time.monotonic()
+        last = self._manual_refresh_at.get(user_id)
+        if last is not None and now - last < self.settings.news_manual_refresh_seconds:
+            return False
+        self._manual_refresh_at[user_id] = now
+        return True
 
     # ------------------------------------------------------------------
     # yfinance fetching (sync, runs in a worker thread)
@@ -155,6 +169,10 @@ class NewsService:
             return []
 
     async def fetch_ticker_news(self, ticker: str, market: str) -> list:
+        async with self._fetch_slots:
+            return await self._fetch_ticker_news(ticker, market)
+
+    async def _fetch_ticker_news(self, ticker: str, market: str) -> list:
         """Fetch structured news for one ticker (async wrapper)."""
         return await asyncio.to_thread(self._fetch_ticker_news_sync, ticker, market)
 

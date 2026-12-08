@@ -1,14 +1,17 @@
 """WebSocket routes for real-time streaming."""
 
 import json
-import asyncio
+import logging
 from typing import Optional
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, status
 
 from app.websocket import ws_manager
 from app.auth.stream_tickets import redeem_ticket
 
-router = APIRouter(prefix="/ws", tags=["websocket"])
+logger = logging.getLogger("tradingagents.ws")
+
+# Mounted under /ws in main.py, so the endpoint is /ws/{job_id}.
+router = APIRouter(tags=["websocket"])
 
 
 @router.websocket("/{job_id}")
@@ -49,9 +52,10 @@ async def websocket_endpoint(
     except WebSocketDisconnect:
         pass
     except Exception as exc:
+        logger.exception("WebSocket error for job %s", job_id)
         await ws_manager.send_to_job(
             job_id,
-            {"agent": "system", "status": "error", "error": str(exc)},
+            {"agent": "system", "type": "error", "error": "The connection hit an error."},
         )
     finally:
         await ws_manager.disconnect(job_id, websocket)

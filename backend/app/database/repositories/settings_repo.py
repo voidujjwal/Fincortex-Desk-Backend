@@ -2,6 +2,7 @@
 
 from typing import Optional
 from app.database.repositories.base import BaseRepository
+from app.database.query import run_query
 
 
 class SettingsRepository(BaseRepository):
@@ -12,7 +13,7 @@ class SettingsRepository(BaseRepository):
 
     async def get_by_user_id(self, user_id: str) -> Optional[dict]:
         """Fetch settings for a user."""
-        result = self._table.select("*").eq("user_id", user_id).execute()
+        result = await run_query(self._table.select("*").eq("user_id", user_id))
         if result.data:
             return result.data[0]
         return None

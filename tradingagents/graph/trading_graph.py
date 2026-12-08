@@ -20,6 +20,10 @@ from tradingagents.agents.utils.agent_states import (
 )
 from tradingagents.dataflows.config import set_config
 
+
+class RunStopped(Exception):
+    """Raised between graph steps when the caller asked the run to stop."""
+
 # Import the new abstract tool methods from agent_utils
 from tradingagents.agents.utils.agent_utils import (
     get_stock_data,
@@ -208,18 +212,45 @@ class TradingAgentsGraph:
             ),
         }
 
-    def propagate(self, company_name, trade_date):
-        """Run the trading agents graph for a company on a specific date."""
+    def propagate(
+        self,
+        company_name,
+        trade_date,
+        user_context: str = "",
+        on_step=None,
+        should_stop=None,
+        callbacks: Optional[List] = None,
+    ):
+        """Run the trading agents graph for a company on a specific date.
+
+        on_step(node_name, update) is called after every graph step, as it
+        happens. should_stop() is checked between steps; when it returns True
+        the run stops with RunStopped instead of spending more tokens.
+        callbacks are LangChain callback handlers for every LLM and tool call.
+        """
 
         self.ticker = company_name
 
         # Initialize state
         init_agent_state = self.propagator.create_initial_state(
-            company_name, trade_date
+            company_name, trade_date, user_context
         )
-        args = self.propagator.get_graph_args()
+        args = self.propagator.get_graph_args(callbacks)
 
-        if self.debug:
+        if on_step is not None or should_stop is not None:
+            args["stream_mode"] = ["updates", "values"]
+            final_state = None
+            for mode, chunk in self.graph.stream(init_agent_state, **args):
+                if mode == "values":
+                    final_state = chunk
+                elif on_step is not None:
+                    for node_name, update in (chunk or {}).items():
+                        on_step(node_name, update or {})
+                if should_stop is not None and should_stop():
+                    raise RunStopped("Run stopped before it finished")
+            if final_state is None:
+                raise RuntimeError("The graph finished without producing a state")
+        elif self.debug:
             # Debug mode with tracing
             trace = []
             for chunk in self.graph.stream(init_agent_state, **args):
