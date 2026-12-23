@@ -14,6 +14,12 @@ from typing import Any, Optional, Callable
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 from tradingagents.default_config import DEFAULT_CONFIG
 
+from app.models_catalog import (
+    DEFAULT_DEEP_MODEL,
+    DEFAULT_QUICK_MODEL,
+    PROVIDER_FOR,
+    PROVIDER_KEY_ENV,
+)
 from app.services.run_tracking import (
     AGENTS_FOR_ROLE,
     MissingKeyError,
@@ -56,17 +62,6 @@ UI_KEY_FOR_ROLE = {
     "portfolio_manager": "risk_manager",
 }
 
-# Environment variables that hold each provider's API key (any one will do).
-PROVIDER_KEY_ENV = {
-    "openai": ("OPENAI_API_KEY",),
-    "anthropic": ("ANTHROPIC_API_KEY",),
-    "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
-    "xai": ("XAI_API_KEY",),
-    "nvidia": ("NVIDIA_API_KEY",),
-    "openrouter": ("OPENROUTER_API_KEY",),
-    "ollama": (),
-}
-
 PROVIDER_LABELS = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
@@ -77,37 +72,10 @@ PROVIDER_LABELS = {
     "ollama": "Ollama",
 }
 
-MODEL_CATALOG = {
-    # OpenAI
-    "gpt-5-mini": "openai",
-    "gpt-5-nano": "openai",
-    "gpt-5.4": "openai",
-    "gpt-4.1": "openai",
-    # Anthropic
-    "claude-sonnet-4-6": "anthropic",
-    "claude-haiku-4-5": "anthropic",
-    "claude-sonnet-4-5": "anthropic",
-    # Google
-    "gemini-3-flash-preview": "google",
-    "gemini-2.5-flash": "google",
-    "gemini-3.1-flash-lite-preview": "google",
-    "gemini-2.5-flash-lite": "google",
-    # xAI
-    "grok-4-1-fast-non-reasoning": "xai",
-    "grok-4-fast-non-reasoning": "xai",
-    "grok-4-1-fast-reasoning": "xai",
-    # NVIDIA (OpenAI-compatible endpoint)
-    "nvidia/nemotron-3-ultra-550b-a55b": "nvidia",
-    # OpenRouter
-    "z-ai/glm-4.5-air": "openrouter",
-    # Ollama (local)
-    "qwen3:latest": "ollama",
-    "gpt-oss:latest": "ollama",
-    "glm-4.7-flash:latest": "ollama",
-}
+# Model id -> provider, from the shared catalog.
+MODEL_CATALOG = PROVIDER_FOR
 
 DEFAULT_TIMEOUT_SECONDS = 600
-
 
 class TradingAgentsService:
     """Wrapper around the TradingAgents execution pipeline.
@@ -163,7 +131,9 @@ class TradingAgentsService:
     _PROVIDER_BACKEND_URLS = {
         "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/",
-        "google": "https://generativelanguage.googleapis.com/v1",
+        # The Gemini client picks its own endpoint; forcing the v1 URL makes
+        # every model call return 404.
+        "google": None,
         "nvidia": "https://integrate.api.nvidia.com/v1",
         "xai": "https://api.x.ai/v1",
         "openrouter": "https://openrouter.ai/api/v1",
@@ -175,11 +145,11 @@ class TradingAgentsService:
 
         A role uses the model picked for it in the request; a role with no
         pick uses the request's quick or deep model, and failing that the
-        default config. Nothing is swapped for another provider's model.
+        catalog's free defaults. Nothing is swapped for another provider's model.
         """
         picked = {k: str(v).strip() for k, v in (models or {}).items() if k and v and str(v).strip()}
-        quick = picked.get("quick_think_llm") or picked.get("quick_think") or DEFAULT_CONFIG["quick_think_llm"]
-        deep = picked.get("deep_think_llm") or picked.get("deep_think") or DEFAULT_CONFIG["deep_think_llm"]
+        quick = picked.get("quick_think_llm") or picked.get("quick_think") or DEFAULT_QUICK_MODEL
+        deep = picked.get("deep_think_llm") or picked.get("deep_think") or DEFAULT_DEEP_MODEL
         roles: dict[str, str] = {}
         for role, (keys, tier) in ROLE_MODEL_KEYS.items():
             chosen = next((picked[k] for k in keys if picked.get(k)), None)
