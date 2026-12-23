@@ -22,6 +22,15 @@ from app.database.query import run_query
 from app.database.repositories.analysis_repo import AnalysisRepository
 from app.database.repositories.analysis_event_repo import AnalysisEventRepository
 from app.database.repositories.agent_report_repo import AgentReportRepository
+from app.models_catalog import (
+    DEFAULT_DEEP_MODEL,
+    DEFAULT_QUICK_MODEL,
+    FREE_MODEL_IDS,
+    MODEL_IDS,
+    MODELS,
+    available_models,
+)
+from app.database.repositories.lesson_repo import LessonRepository, lessons_by_role
 from app.database.repositories.usage_repo import UsageRepository, utc_today
 from app.queue import AsyncioJobQueue, Job
 from app.services.trading_agents_service import TradingAgentsService
@@ -43,36 +52,8 @@ def _model_for(models_sel: dict, key: str) -> Optional[str]:
     """The model recorded for an agent, or the run's quick model, or None."""
     return models_sel.get(key) or models_sel.get("quick_think_llm") or None
 
-# Models a run may use. Requests naming anything else are rejected.
-MODEL_CATALOG: tuple[dict, ...] = (
-    # OpenAI
-    {"id": "gpt-5-mini", "label": "GPT-5 Mini - Balanced speed, cost, and capability", "provider": "OpenAI"},
-    {"id": "gpt-5-nano", "label": "GPT-5 Nano - High-throughput, simple tasks", "provider": "OpenAI"},
-    {"id": "gpt-5.4", "label": "GPT-5.4 - Latest frontier, 1M context", "provider": "OpenAI"},
-    {"id": "gpt-4.1", "label": "GPT-4.1 - Smartest non-reasoning model", "provider": "OpenAI"},
-    # Anthropic
-    {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6 - Best speed and intelligence balance", "provider": "Anthropic"},
-    {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5 - Fast, near-instant responses", "provider": "Anthropic"},
-    {"id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5 - Agents and coding", "provider": "Anthropic"},
-    # Google
-    {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash - Next-gen fast", "provider": "Google"},
-    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash - Balanced, stable", "provider": "Google"},
-    {"id": "gemini-3.1-flash-lite-preview", "label": "Gemini 3.1 Flash Lite - Most cost-efficient", "provider": "Google"},
-    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite - Fast, low-cost", "provider": "Google"},
-    # xAI
-    {"id": "grok-4-1-fast-non-reasoning", "label": "Grok 4.1 Fast (Non-Reasoning) - Speed optimized, 2M ctx", "provider": "xAI"},
-    {"id": "grok-4-fast-non-reasoning", "label": "Grok 4 Fast (Non-Reasoning) - Speed optimized", "provider": "xAI"},
-    {"id": "grok-4-1-fast-reasoning", "label": "Grok 4.1 Fast (Reasoning) - High-performance, 2M ctx", "provider": "xAI"},
-    # NVIDIA
-    {"id": "nvidia/nemotron-3-ultra-550b-a55b", "label": "NVIDIA Nemotron 3 Ultra (free)", "provider": "NVIDIA"},
-    # OpenRouter
-    {"id": "z-ai/glm-4.5-air", "label": "Z.AI GLM 4.5 Air (free)", "provider": "OpenRouter"},
-    # Ollama
-    {"id": "qwen3:latest", "label": "Qwen3:latest (8B, local)", "provider": "Ollama"},
-    {"id": "gpt-oss:latest", "label": "GPT-OSS:latest (20B, local)", "provider": "Ollama"},
-    {"id": "glm-4.7-flash:latest", "label": "GLM-4.7-Flash:latest (30B, local)", "provider": "Ollama"},
-)
-MODEL_IDS = frozenset(m["id"] for m in MODEL_CATALOG)
+# Models a run may use (app/models_catalog.py). Requests naming anything else are rejected.
+MODEL_CATALOG = MODELS
 
 
 EVENT_MESSAGE_LIMIT = 8000
@@ -209,6 +190,7 @@ class AnalysisService:
         self.analysis_repo = AnalysisRepository(self.supabase)
         self.event_repo = AnalysisEventRepository(self.supabase)
         self.agent_report_repo = AgentReportRepository(self.supabase)
+        self.lesson_repo = LessonRepository(self.supabase)
         self.usage_repo = UsageRepository(self.supabase)
         self.trading_service = TradingAgentsService()
         self.news_service = news_service or NewsService(self.settings)
@@ -260,6 +242,17 @@ class AnalysisService:
             research_depth != "shallow" or max(max_debate_rounds, max_risk_discuss_rounds) > 1
         ):
             raise HTTPException(status_code=403, detail="Medium and deep research are part of the Pro plan.")
+        if plan.lower() == "free":
+            locked = sorted({str(m) for m in models.values() if m and str(m) not in FREE_MODEL_IDS})
+            if locked:
+                raise HTTPException(
+                    status_code=403,
+                    detail="The Free plan includes "
+                    + " and ".join(sorted(FREE_MODEL_IDS))
+                    + ". These models are part of the Pro plan: "
+                    + ", ".join(locked)
+                    + ".",
+                )
         await self._ensure_profile_exists(user_id, email)
 
         async with self._admit_lock:
@@ -651,16 +644,18 @@ class AnalysisService:
         }
 
     async def get_models(self) -> dict:
-        """Return available models formatted for frontend."""
-        formatted_models = list(MODEL_CATALOG)
+        """Models this server can run, which ones the Free plan includes, and the defaults."""
+        formatted_models = available_models()
         agent_keys = [
             "quick_think", "deep_think",
             "fundamental", "technical", "news", "social", "sentiment",
             "debate_bull", "debate_bear", "trader", "risk_manager"
         ]
-        res = {"models": formatted_models}
+        res: dict = {"models": formatted_models}
         for k in agent_keys:
             res[k] = formatted_models
+        res["free_models"] = sorted(FREE_MODEL_IDS)
+        res["defaults"] = {"quick_think_llm": DEFAULT_QUICK_MODEL, "deep_think_llm": DEFAULT_DEEP_MODEL}
         return res
 
     async def get_profile(self, user_id: str) -> Optional[dict]:
@@ -761,6 +756,7 @@ class AnalysisService:
             async with self._run_slots:
                 await self.analysis_repo.update(job_id, {"status": "running"})
                 await self._emit_event(job_id, "system", "running", f"Starting analysis for {ticker}", 0.0)
+                lessons = await self._recall_lessons(job_id, user_id)
 
                 result = await self.trading_service.run_analysis(
                     job_id=job_id,
@@ -773,6 +769,7 @@ class AnalysisService:
                     user_context=user_context,
                     on_step=reporter,
                     timeout=self.settings.analysis_timeout_seconds,
+                    lessons=lessons,
                 )
 
             final_state = result["final_state"]
@@ -810,6 +807,71 @@ class AnalysisService:
         finally:
             await self._release(user_id)
             logger.info("[%s] Background execution finished in %.2fs total", job_id, time.monotonic() - t_start)
+
+    async def _recall_lessons(self, job_id: str, user_id: str) -> dict:
+        """This user's past lessons, grouped by agent, for the run to recall from.
+
+        A missing table or a database error never stops the run: it just runs
+        without lessons.
+        """
+        repo = getattr(self, "lesson_repo", None)
+        if repo is None or not self.settings.learning_enabled:
+            return {}
+        try:
+            rows = await repo.recent_for_user(user_id, self.settings.learning_recall_limit)
+        except Exception as exc:
+            logger.warning("[%s] Could not load past lessons: %s", job_id, exc)
+            return {}
+        lessons = lessons_by_role(rows)
+        calls = len({situation for pairs in lessons.values() for situation, _ in pairs})
+        if calls:
+            await self._emit_event(
+                job_id, "system", "running",
+                f"Recalling lessons from {calls} past call{'s' if calls != 1 else ''}", 0.0,
+            )
+        logger.info("[%s] Loaded %d lessons from %d past calls", job_id, len(rows), calls)
+        return lessons
+
+    async def learning_inputs(self, row: dict) -> dict:
+        """A stored run with every agent's text filled in, for the learning job.
+
+        Older runs keep some text only in agent_reports; this merges it the
+        same way the report page does and copies it back to the flat columns.
+        """
+        merged = await self._merge_agent_reports(dict(row))
+        debate = merged.get("investment_debate_state") or {}
+        risk = merged.get("risk_debate_state") or {}
+        for column, value in (
+            ("bull_debate", debate.get("bull_history")),
+            ("bear_debate", debate.get("bear_history")),
+            ("judge_decision", debate.get("judge_decision")),
+            ("risk_manager_decision", risk.get("judge_decision")),
+        ):
+            if not merged.get(column) and value:
+                merged[column] = value
+        return merged
+
+    async def get_learning_summary(self, user_id: str) -> dict:
+        """How the agents have done on this user's scored calls, and how much they have learned."""
+        repo = self.lesson_repo
+        scored = await repo.scored_for_user(user_id)
+        lessons = await repo.count_for_user(user_id)
+        directional = [r for r in scored if r.get("outcome_position_return_pct") is not None
+                       and (r.get("decision") or "").upper() != "HOLD"]
+        wins = [r for r in directional if float(r["outcome_position_return_pct"]) > 0]
+        avg = (
+            round(sum(float(r["outcome_position_return_pct"]) for r in directional) / len(directional), 2)
+            if directional else None
+        )
+        return {
+            "enabled": self.settings.learning_enabled,
+            "holding_days": self.settings.learning_holding_days,
+            "scored_calls": len(scored),
+            "lessons": lessons,
+            "hit_rate": round(len(wins) / len(directional), 3) if directional else None,
+            "avg_position_return_pct": avg,
+            "recent": scored[:10],
+        }
 
     async def _fail(
         self,

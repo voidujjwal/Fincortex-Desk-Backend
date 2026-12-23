@@ -18,6 +18,7 @@ from app.database import get_supabase_client
 from app.queue import AsyncioJobQueue
 from app.services.analysis_service import AnalysisService
 from app.services.news_service import NewsService
+from app.services.learning_service import LearningService
 from app.websocket import ws_manager
 
 # Import routes
@@ -60,15 +61,30 @@ async def lifespan(app: FastAPI):
         app.state.news_service.run_scheduler()
     )
 
+    # Self-learning: score finished calls after the holding period.
+    analysis_service = app.state.analysis_service
+    app.state.learning_service = LearningService(
+        settings=settings,
+        lesson_repo=analysis_service.lesson_repo,
+        make_llm=lambda row: analysis_service.trading_service.review_llms(
+            row.get("selected_models"), settings.learning_model
+        ),
+        hydrate=analysis_service.learning_inputs,
+    )
+    app.state.learning_scheduler_task = asyncio.create_task(
+        app.state.learning_service.run_scheduler()
+    )
+
     logger.info("TradingAgents backend started successfully")
 
     yield
 
     # Shutdown
     logger.info("Shutting down TradingAgents backend...")
-    scheduler_task = getattr(app.state, "news_scheduler_task", None)
-    if scheduler_task is not None:
-        scheduler_task.cancel()
+    for name in ("news_scheduler_task", "learning_scheduler_task"):
+        task = getattr(app.state, name, None)
+        if task is not None:
+            task.cancel()
 
 
 def create_app() -> FastAPI:

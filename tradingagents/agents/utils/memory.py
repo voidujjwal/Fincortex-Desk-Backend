@@ -23,6 +23,7 @@ class FinancialSituationMemory:
         self.documents: List[str] = []
         self.recommendations: List[str] = []
         self.bm25 = None
+        self._doc_tokens: List[set] = []
 
     def _tokenize(self, text: str) -> List[str]:
         """Tokenize text for BM25 indexing.
@@ -38,8 +39,10 @@ class FinancialSituationMemory:
         if self.documents:
             tokenized_docs = [self._tokenize(doc) for doc in self.documents]
             self.bm25 = BM25Okapi(tokenized_docs)
+            self._doc_tokens = [set(tokens) for tokens in tokenized_docs]
         else:
             self.bm25 = None
+            self._doc_tokens = []
 
     def add_situations(self, situations_and_advice: List[Tuple[str, str]]):
         """Add financial situations and their corresponding advice.
@@ -73,8 +76,15 @@ class FinancialSituationMemory:
         # Get BM25 scores for all documents
         scores = self.bm25.get_scores(query_tokens)
 
-        # Get top-n indices sorted by score (descending)
-        top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:n_matches]
+        # Words shared with the current situation. BM25 scores every document 0
+        # while there are only a few of them, so the overlap breaks ties, and a
+        # document sharing no words is never a match.
+        query_set = set(query_tokens)
+        overlap = [len(query_set & tokens) for tokens in self._doc_tokens]
+
+        # Get top-n indices sorted by score, then overlap (descending)
+        candidates = [i for i in range(len(scores)) if overlap[i] > 0]
+        top_indices = sorted(candidates, key=lambda i: (scores[i], overlap[i]), reverse=True)[:n_matches]
 
         # Build results
         results = []
@@ -96,6 +106,7 @@ class FinancialSituationMemory:
         self.documents = []
         self.recommendations = []
         self.bm25 = None
+        self._doc_tokens = []
 
 
 if __name__ == "__main__":

@@ -40,6 +40,47 @@ backend expects `20261207090000_run_tracking_and_usage.sql` to be applied:
 it adds the run-tracking columns and the `claim_daily_run` /
 `refund_daily_run` functions the daily limit uses.
 
+## Self-learning
+
+Twenty trading days after a completed analysis, the backend judges the call
+against what the stock actually did and has the deciding agents (bull, bear,
+research manager, trader, portfolio manager) review their own reasoning. The
+reviews are stored in `agent_lessons`. In that user's later runs, each of those
+agents recalls the two most similar past lessons before it speaks. Lessons are
+per user.
+
+- A call is read as a position: long for BUY/OVERWEIGHT, short for
+  SELL/UNDERWEIGHT, flat for HOLD. Entry is the close on the analysis date (or
+  the last close before it), exit the close 20 trading days later. The
+  market's move (SPY, or ^NSEI for `.NS`/`.BO` tickers) is given for context.
+- Each scored call costs five model calls: the reviewer is the quick model the
+  run used, or `LEARNING_MODEL`.
+- The job runs at startup and every `LEARNING_INTERVAL_HOURS`, scoring up to
+  `LEARNING_BATCH_SIZE` calls per pass. A call that fails
+  `LEARNING_MAX_ATTEMPTS` times is marked `error` and skipped.
+- `GET /api/learning` returns the signed-in user's hit rate, average position
+  return and lesson count.
+
+Requires `supabase/migrations/20261220120000_agent_lessons.sql` (frontend
+repository). Until it is applied the job logs a warning and runs go on without
+lessons.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `LEARNING_ENABLED` | `true` | Turn the job and recall off |
+| `LEARNING_HOLDING_DAYS` | `20` | Trading days before a call is judged |
+| `LEARNING_INTERVAL_HOURS` | `6` | Time between passes |
+| `LEARNING_BATCH_SIZE` | `5` | Calls scored per pass |
+| `LEARNING_MODEL` | (run's quick model) | Model that writes the reviews |
+| `LEARNING_RECALL_LIMIT` | `200` | Newest lessons loaded into a run |
+
+Run a pass by hand (preview first; `--apply` calls the models and writes):
+
+```bash
+PYTHONPATH=.:.. ../tradingagents/bin/python scripts/run_learning.py
+PYTHONPATH=.:.. ../tradingagents/bin/python scripts/run_learning.py --apply --limit 3
+```
+
 ## Tests
 
 ```bash
