@@ -77,6 +77,29 @@ MODEL_CATALOG = PROVIDER_FOR
 
 DEFAULT_TIMEOUT_SECONDS = 600
 
+# Lesson role (agent_lessons.role) -> the graph memory that agent recalls from.
+LESSON_MEMORIES = {
+    "bull": "bull_memory",
+    "bear": "bear_memory",
+    "research_manager": "invest_judge_memory",
+    "trader": "trader_memory",
+    "portfolio_manager": "portfolio_manager_memory",
+}
+
+
+def seed_memories(graph: Any, lessons: Optional[dict]) -> int:
+    """Load past lessons into a graph's agent memories. Returns how many were loaded."""
+    loaded = 0
+    for role, pairs in (lessons or {}).items():
+        attr = LESSON_MEMORIES.get(role)
+        memory = getattr(graph, attr, None) if attr else None
+        if memory is None or not pairs:
+            continue
+        memory.add_situations(list(pairs))
+        loaded += len(pairs)
+    return loaded
+
+
 class TradingAgentsService:
     """Wrapper around the TradingAgents execution pipeline.
 
@@ -231,6 +254,7 @@ class TradingAgentsService:
         user_context: str = "",
         on_step: Optional[Callable[[str, dict], None]] = None,
         timeout: Optional[int] = None,
+        lessons: Optional[dict] = None,
     ) -> dict:
         """Run a full TradingAgents analysis for a ticker.
 
@@ -238,6 +262,9 @@ class TradingAgentsService:
         graph step. When the timeout passes, the run is asked to stop at the
         next step boundary (an LLM call already in flight still finishes) and
         asyncio.TimeoutError is raised here.
+
+        lessons maps an agent role to (situation, lesson) pairs from this
+        user's past calls; each agent recalls the closest ones before it speaks.
 
         Returns a dict with final_state, decision, the models each role used,
         token usage and per-agent timings.
@@ -290,6 +317,8 @@ class TradingAgentsService:
                 selected_analysts=selected_analysts,
                 config=config,
             )
+            if lessons:
+                seed_memories(graph, lessons)
             self._active_jobs[job_id] = graph
             t_prop = time.monotonic()
             final_state, decision = graph.propagate(
@@ -353,6 +382,44 @@ class TradingAgentsService:
             "execution_time_seconds": round(result.get("elapsed", total_elapsed), 2),
             "total_time_seconds": round(total_elapsed, 2),
         }
+
+    def review_llms(
+        self, selected_models: Optional[dict], override_model: str = "", limit: int = 4
+    ) -> list[tuple[Any, str]]:
+        """Chat models to write a finished run's reviews, best first, with names.
+
+        Order: override_model, the run's own models the app still offers, then
+        the other offered models. Only providers with an API key are included.
+        The learning job moves to the next one when a model fails (providers
+        retire models, accounts run out of credit).
+        """
+        from tradingagents.llm_clients import create_llm_client
+
+        picked = {k: str(v).strip() for k, v in (selected_models or {}).items() if v and str(v).strip()}
+        from_run = [
+            picked.get("quick_think_llm") or picked.get("quick_think") or "",
+            *picked.values(),
+            self.resolve_role_models(selected_models)["signal_processor"],
+        ]
+        override = (override_model or "").strip()
+        candidates = [override, *(m for m in from_run if m in MODEL_CATALOG), *MODEL_CATALOG]
+        chosen: list[tuple[Any, str]] = []
+        for model in dict.fromkeys(m for m in candidates if m):
+            if MODEL_CATALOG.get(model) == "ollama" and model != override:
+                continue  # a local server may not be running
+            provider = self._resolve_provider(model)
+            envs = PROVIDER_KEY_ENV.get(provider, ())
+            if envs and not any(os.environ.get(e) for e in envs):
+                continue
+            client = create_llm_client(
+                provider=provider, model=model, base_url=self._PROVIDER_BACKEND_URLS.get(provider)
+            )
+            chosen.append((client.get_llm(), model))
+            if len(chosen) >= limit:
+                break
+        if not chosen:
+            raise MissingKeyError("No API key for any model that could write the reviews")
+        return chosen
 
     def take_usage(self, job_id: str) -> tuple[dict, dict]:
         """Token usage and timings of a run that ended with an error."""

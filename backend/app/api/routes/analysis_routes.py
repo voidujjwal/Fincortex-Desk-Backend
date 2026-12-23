@@ -219,3 +219,18 @@ async def get_usage(
     """Get today's usage."""
     user_id = user_id_of(user)
     return await service.get_usage(user_id)
+
+@router.get("/learning")
+async def get_learning(
+    service: AnalysisService = Depends(get_analysis_service),
+    user: dict = Depends(get_current_user),
+):
+    """How the agents' past calls turned out and how many lessons they keep."""
+    user_id = user_id_of(user)
+    try:
+        return await service.get_learning_summary(user_id)
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Self-learning data is not available yet (has the agent_lessons migration been applied?)",
+        )

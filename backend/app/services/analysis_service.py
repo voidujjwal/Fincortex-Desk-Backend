@@ -30,6 +30,7 @@ from app.models_catalog import (
     MODELS,
     available_models,
 )
+from app.database.repositories.lesson_repo import LessonRepository, lessons_by_role
 from app.database.repositories.usage_repo import UsageRepository, utc_today
 from app.queue import AsyncioJobQueue, Job
 from app.services.trading_agents_service import TradingAgentsService
@@ -189,6 +190,7 @@ class AnalysisService:
         self.analysis_repo = AnalysisRepository(self.supabase)
         self.event_repo = AnalysisEventRepository(self.supabase)
         self.agent_report_repo = AgentReportRepository(self.supabase)
+        self.lesson_repo = LessonRepository(self.supabase)
         self.usage_repo = UsageRepository(self.supabase)
         self.trading_service = TradingAgentsService()
         self.news_service = news_service or NewsService(self.settings)
@@ -754,6 +756,7 @@ class AnalysisService:
             async with self._run_slots:
                 await self.analysis_repo.update(job_id, {"status": "running"})
                 await self._emit_event(job_id, "system", "running", f"Starting analysis for {ticker}", 0.0)
+                lessons = await self._recall_lessons(job_id, user_id)
 
                 result = await self.trading_service.run_analysis(
                     job_id=job_id,
@@ -766,6 +769,7 @@ class AnalysisService:
                     user_context=user_context,
                     on_step=reporter,
                     timeout=self.settings.analysis_timeout_seconds,
+                    lessons=lessons,
                 )
 
             final_state = result["final_state"]
@@ -803,6 +807,71 @@ class AnalysisService:
         finally:
             await self._release(user_id)
             logger.info("[%s] Background execution finished in %.2fs total", job_id, time.monotonic() - t_start)
+
+    async def _recall_lessons(self, job_id: str, user_id: str) -> dict:
+        """This user's past lessons, grouped by agent, for the run to recall from.
+
+        A missing table or a database error never stops the run: it just runs
+        without lessons.
+        """
+        repo = getattr(self, "lesson_repo", None)
+        if repo is None or not self.settings.learning_enabled:
+            return {}
+        try:
+            rows = await repo.recent_for_user(user_id, self.settings.learning_recall_limit)
+        except Exception as exc:
+            logger.warning("[%s] Could not load past lessons: %s", job_id, exc)
+            return {}
+        lessons = lessons_by_role(rows)
+        calls = len({situation for pairs in lessons.values() for situation, _ in pairs})
+        if calls:
+            await self._emit_event(
+                job_id, "system", "running",
+                f"Recalling lessons from {calls} past call{'s' if calls != 1 else ''}", 0.0,
+            )
+        logger.info("[%s] Loaded %d lessons from %d past calls", job_id, len(rows), calls)
+        return lessons
+
+    async def learning_inputs(self, row: dict) -> dict:
+        """A stored run with every agent's text filled in, for the learning job.
+
+        Older runs keep some text only in agent_reports; this merges it the
+        same way the report page does and copies it back to the flat columns.
+        """
+        merged = await self._merge_agent_reports(dict(row))
+        debate = merged.get("investment_debate_state") or {}
+        risk = merged.get("risk_debate_state") or {}
+        for column, value in (
+            ("bull_debate", debate.get("bull_history")),
+            ("bear_debate", debate.get("bear_history")),
+            ("judge_decision", debate.get("judge_decision")),
+            ("risk_manager_decision", risk.get("judge_decision")),
+        ):
+            if not merged.get(column) and value:
+                merged[column] = value
+        return merged
+
+    async def get_learning_summary(self, user_id: str) -> dict:
+        """How the agents have done on this user's scored calls, and how much they have learned."""
+        repo = self.lesson_repo
+        scored = await repo.scored_for_user(user_id)
+        lessons = await repo.count_for_user(user_id)
+        directional = [r for r in scored if r.get("outcome_position_return_pct") is not None
+                       and (r.get("decision") or "").upper() != "HOLD"]
+        wins = [r for r in directional if float(r["outcome_position_return_pct"]) > 0]
+        avg = (
+            round(sum(float(r["outcome_position_return_pct"]) for r in directional) / len(directional), 2)
+            if directional else None
+        )
+        return {
+            "enabled": self.settings.learning_enabled,
+            "holding_days": self.settings.learning_holding_days,
+            "scored_calls": len(scored),
+            "lessons": lessons,
+            "hit_rate": round(len(wins) / len(directional), 3) if directional else None,
+            "avg_position_return_pct": avg,
+            "recent": scored[:10],
+        }
 
     async def _fail(
         self,

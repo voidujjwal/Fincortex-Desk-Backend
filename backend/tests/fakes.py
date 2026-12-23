@@ -80,6 +80,40 @@ class FakeEvents:
         return sorted((r for r in self.rows if r["analysis_id"] == job_id), key=lambda r: r["timestamp"])
 
 
+class FakeLessons:
+    """Stands in for LessonRepository."""
+
+    def __init__(self, due=None, lessons=None):
+        self.due: list[dict] = list(due or [])
+        self.lessons: list[dict] = list(lessons or [])
+        self.outcomes: dict[str, dict] = {}
+        self.fail_recall = False
+        self.due_queries: list[tuple[str, int]] = []
+
+    async def list_due(self, latest_analysis_date, limit):
+        self.due_queries.append((latest_analysis_date, limit))
+        return [
+            dict(r) for r in self.due
+            if r["analysis_date"] <= latest_analysis_date
+            and self.outcomes.get(r["id"], {}).get("outcome_status") is None
+        ][:limit]
+
+    async def record_outcome(self, analysis_id, data):
+        self.outcomes.setdefault(analysis_id, {}).update(data)
+        for row in self.due:
+            if row["id"] == analysis_id and "outcome_attempts" in data:
+                row["outcome_attempts"] = data["outcome_attempts"]
+
+    async def save_lessons(self, rows):
+        keys = {(r["analysis_id"], r["role"]) for r in rows}
+        self.lessons = [r for r in self.lessons if (r["analysis_id"], r["role"]) not in keys] + list(rows)
+
+    async def recent_for_user(self, user_id, limit):
+        if self.fail_recall:
+            raise RuntimeError('relation "agent_lessons" does not exist')
+        return [r for r in reversed(self.lessons) if r["user_id"] == user_id][:limit]
+
+
 class FakeQueue:
     def __init__(self):
         self.jobs = []
@@ -101,6 +135,7 @@ class FakeTrading:
         return []
 
     async def run_analysis(self, **kwargs):
+        self.last_kwargs = kwargs
         on_step = kwargs.get("on_step")
         if on_step:
             on_step("Market Analyst", {"messages": []})
@@ -122,6 +157,7 @@ def make_service(plan="free", trading=None, **settings) -> AnalysisService:
     svc.event_repo = FakeEvents()
     svc.queue = FakeQueue()
     svc.trading_service = trading or FakeTrading()
+    svc.lesson_repo = FakeLessons()
     svc.news_service = SimpleNamespace(add_interest=_noop)
     svc._admit_lock = asyncio.Lock()
     svc._active_by_user = {}
